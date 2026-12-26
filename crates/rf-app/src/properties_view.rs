@@ -1241,26 +1241,31 @@ impl PropsView {
     #[cfg(not(target_os = "linux"))]
     fn change_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.single().map(Path::to_path_buf) else { return };
-        let owner = Self::hwnd(window);
-        let (tx, rx) = futures::channel::oneshot::channel();
-        rf_win::sta::run(move |_| {
-            #[cfg(windows)]
-            let _ = rf_win::shell::open_with_dialog(windows::Win32::Foundation::HWND(owner as *mut _), &p);
-            #[cfg(not(windows))]
-            let _ = rf_win::shell::open_with_dialog(owner, &p);
-            let _ = tx.send(rf_win::fileinfo::opens_with(&p));
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(app) = rx.await {
-                let _ = this.update(cx, |v, cx| {
-                    if let Some(Ok(i)) = &mut v.info {
-                        i.opens_with = app;
-                    }
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        #[cfg(target_os = "linux")]
+        crate::ctx_menu::choose_open_with(vec![p], window.mouse_position(), window, cx);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let owner = Self::hwnd(window);
+            let (tx, rx) = futures::channel::oneshot::channel();
+            rf_win::sta::run(move |_| {
+                #[cfg(windows)]
+                let _ = rf_win::shell::open_with_dialog(windows::Win32::Foundation::HWND(owner as *mut _), &p);
+                #[cfg(not(windows))]
+                let _ = rf_win::shell::open_with_dialog(owner, &p);
+                let _ = tx.send(rf_win::fileinfo::opens_with(&p));
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(app) = rx.await {
+                    let _ = this.update(cx, |v, cx| {
+                        if let Some(Ok(i)) = &mut v.info {
+                            i.opens_with = app;
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     /// Windows' "Change Icon" dialog; `apply` takes the choice to the shortcut, web shortcut or folder.

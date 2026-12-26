@@ -1521,6 +1521,7 @@ mod tests {
 
     #[test]
     fn duration_column_formats_a_player_clock_and_blanks_unknown_values() {
+        use rf_core::propcols::{PropCell, PropValue};
         let cell = |value: PropValue| PropCell { text: Arc::from(""), value };
         // seconds, minutes, hours (100-ns ticks: 1 s = 10_000_000)
         assert_eq!(duration_clock(&cell(PropValue::Int(3 * 10_000_000))).as_deref(), Some("0:03"));

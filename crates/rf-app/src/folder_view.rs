@@ -8645,6 +8645,8 @@ impl FolderView {
                 let sliced = part.is_some();
                 this.cell_hover(vi, *on, sliced, hover_select, window, cx);
             }));
+        #[cfg(target_os = "linux")]
+        let cell = cell.when_some(self.path_of(ei).and_then(|path| self.drag_external_paths(&path, selected)), |cell, paths| linux_file_drag(cell, paths));
         cell
     }
 
@@ -9787,6 +9789,13 @@ impl FolderView {
             }
         }
         false
+    }
+
+    /// Linux: the payload a row starts a GPUI drag with. A row in a multi-selection drags the whole selection.
+    #[cfg(target_os = "linux")]
+    fn drag_external_paths(&self, path: &Path, selected: bool) -> Option<ExternalPaths> {
+        let paths = if selected && self.selected.len() > 1 { self.selection_paths() } else { vec![path.to_path_buf()] };
+        linux_drag_payload(paths)
     }
 
     pub fn selection_paths(&self) -> Vec<PathBuf> {
@@ -12616,6 +12625,8 @@ impl FolderView {
                         this.hover_row(vi, *on, cx);
                     }
                 }));
+            #[cfg(target_os = "linux")]
+            let row = row.when_some(self.path_of(ei).and_then(|path| self.drag_external_paths(&path, selected)), |row, paths| linux_file_drag(row, paths));
             // The list puts an item narrower than itself at its left, whichever way the window reads: right to left such a row stood
             // away from its column titles, by the room left over (issue 5608). In a box as wide as the list it stands where they do.
             let row = if name_w.is_some() && gpui::layout_rtl() { div().w_full().flex().child(row).into_any_element() } else { row.into_any_element() };
@@ -14020,6 +14031,11 @@ impl FolderView {
                             crate::ops::drag_paths_out(recent_drag_paths(&path, &this.recent_selected, shown));
                         }
                     }))
+                    .when_some({
+                        let shown = self.home_groups.iter().find(|g| g.kind == 5).map(|g| g.items.as_slice()).unwrap_or(&[]);
+                        let paths = if checked { recent_drag_paths(&target, &self.recent_selected, shown) } else { vec![target.clone()] };
+                        linux_drag_payload(paths)
+                    }, |row, paths| linux_file_drag(row, paths))
                     // a right click: the item selected and Windows' menu for it (copy, delete, Open with, Properties…), issue 440
                     .on_mouse_down(MouseButton::Right, {
                         let target = target.clone();
@@ -15771,6 +15787,8 @@ fn static_column(
                                     view.update(cx, |v, cx| v.column_row_click(dir.clone(), name.clone(), is_dir, second, ctrl, cx));
                                 }
                             });
+                        #[cfg(target_os = "linux")]
+                        let row = row.when_some(linux_drag_payload(vec![drop_path.clone()]), |row, paths| linux_file_drag(row, paths));
                         file_drop_target(row, drop_path, is_dir, &pal, None).into_any_element()
                     })
                     .collect::<Vec<_>>()
@@ -16564,7 +16582,7 @@ impl Render for FolderView {
                 }
                 this.properties(cx)
             }))
-            .on_action(cx.listener(|this, _: &OpenWith, _, cx| this.open_with(cx)))
+            .on_action(cx.listener(|this, _: &OpenWith, window, cx| this.open_with(window, cx)))
             .on_action(cx.listener(|this, _: &CopyItems, window, cx| this.copy_to_clipboard(rf_win::fileops::Transfer::Copy, window, cx)))
             .on_action(cx.listener(|this, _: &CutItems, window, cx| this.copy_to_clipboard(rf_win::fileops::Transfer::Move, window, cx)))
             .on_action(cx.listener(|this, _: &PasteItems, window, cx| this.paste(window, cx)))
@@ -18301,6 +18319,37 @@ mod same_type_tests {
         assert_eq!(same_type_key("photos.2024", true), None, "a folder's dot is no extension");
         assert_eq!(same_type_key("archive.tar.gz", false), Some("gz".into()));
     }
+}
+
+/// Linux: the items to hand to a native file drag. Remote and archive members are left out until they have real files
+/// (the Wayland drag hands the platform file paths).
+#[cfg(target_os = "linux")]
+fn linux_drag_payload(paths: Vec<PathBuf>) -> Option<ExternalPaths> {
+    let paths: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|p| p.is_absolute() && !rf_win::ftp::is_remote(p) && !(crate::archive_view::split(p).is_some() && !p.exists()))
+        .collect();
+    (!paths.is_empty()).then(|| ExternalPaths(paths.into_iter().collect()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_drag_payload(_paths: Vec<PathBuf>) -> Option<ExternalPaths> {
+    None
+}
+
+/// Linux: makes a list row a GPUI drag source. Inside the window drop targets see its `ExternalPaths`; leaving the window,
+/// GPUI promotes it to the platform's native file drag (`text/uri-list` on Wayland).
+#[cfg(target_os = "linux")]
+fn linux_file_drag(row: Stateful<Div>, paths: ExternalPaths) -> Stateful<Div> {
+    row.on_drag(paths, |_, _, _, cx| cx.new(|_| Empty)).external_drag_payload(|paths: &ExternalPaths, _, _| {
+        let files = paths.paths().iter().map(|p| (p.clone(), p.is_dir()));
+        Some(ExternalDragPayload::Files(FileDragPaths::new(files)))
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_file_drag(row: Stateful<Div>, _paths: ExternalPaths) -> Stateful<Div> {
+    row
 }
 
 /// Use the rendered path, so a refresh during a drag cannot retarget it by shifting row indices.

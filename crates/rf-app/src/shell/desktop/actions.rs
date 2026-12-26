@@ -265,19 +265,25 @@ impl DesktopView {
         .detach();
     }
 
-    /// "Birlikte aç…": the shell's chooser for the one selected file.
-    pub(super) fn open_with_selection(&mut self, _cx: &mut Context<Self>) {
+    /// "Birlikte aç…": the chooser for the one selected file.
+    pub(super) fn open_with_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ids = self.selection_ids();
         let [id] = ids.as_slice() else { return };
         if self.item(id).is_none_or(|it| it.is_dir || it.is_virtual()) {
             return;
         }
         if let Some(path) = self.path_of(id) {
-            rf_win::sta::run(move |_| {
-                if let Err(e) = rf_win::shell::open_with(&path) {
-                    log::warn!("desktop open with: {e:#}");
-                }
-            });
+            #[cfg(target_os = "linux")]
+            crate::ctx_menu::choose_open_with(vec![path], window.mouse_position(), window, cx);
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (window, cx);
+                rf_win::sta::run(move |_| {
+                    if let Err(e) = rf_win::shell::open_with(&path) {
+                        log::warn!("desktop open with: {e:#}");
+                    }
+                });
+            }
         }
     }
 
