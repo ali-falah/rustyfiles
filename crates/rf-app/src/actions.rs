@@ -475,6 +475,16 @@ fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-h", ToggleHidden, None),
         KeyBinding::new("ctrl-shift-`", OpenTerminal, None),
     ]);
+    // Fedora/GNOME takes Ctrl+= and Ctrl+- for its own "Increase/Decrease text size" shortcuts
+    // (`org.gnome.settings-daemon.plugins.media-keys`): the compositor handles them before the
+    // window sees the key. Ctrl+Alt+= / Ctrl+Alt+- reach the app there; the plain keys stay bound
+    // for desktops that do not claim them.
+    #[cfg(target_os = "linux")]
+    bind_defaults(cx, [
+        KeyBinding::new("ctrl-alt-=", ZoomIn, f),
+        KeyBinding::new("ctrl-alt-+", ZoomIn, f),
+        KeyBinding::new("ctrl-alt--", ZoomOut, f),
+    ]);
     bind_layout_shifted(cx);
     bind_layout_digits(cx);
 }
@@ -722,6 +732,16 @@ mod tests {
         }
         for keys in ["ctrl-f", "alt-f", "ctrl-shift-n", "win-e", "ctrl--", "f2", "f12", "delete", "enter", "shift-f10", "ctrl-k ctrl-f", "g g", "back", "forward", ""] {
             assert!(!types_text(keys), "{keys}");
+        }
+    }
+
+    #[test]
+    fn linux_zoom_fallback_keys_parse_as_ctrl_alt_shortcuts() {
+        let k = |s: &str| gpui::Keystroke::parse_with_os(s, OperatingSystem::Linux).unwrap();
+        for (stroke, key) in [("ctrl-alt-=", "="), ("ctrl-alt-+", "+"), ("ctrl-alt--", "-")] {
+            let parsed = k(stroke);
+            assert!(parsed.modifiers.control && parsed.modifiers.alt, "{stroke}");
+            assert_eq!(parsed.key, key, "{stroke}");
         }
     }
 

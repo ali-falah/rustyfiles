@@ -430,14 +430,33 @@ pub mod apps {
         Ok(())
     }
 
+    /// The desktop entry of `app`, and the file it was read from.
+    fn entry_with_file(app: &App) -> Option<(Entry, PathBuf)> {
+        let dirs = data_dirs();
+        let entry = entries_in(&dirs).into_iter().find(|e| e.id == app.id)?;
+        let file = dirs.iter().map(|d| d.join("applications").join(&entry.id)).find(|p| p.is_file())?;
+        Some((entry, file))
+    }
+
+    /// The program an entry starts: the first word of its `Exec=` line, found as a file on disk.
+    fn program_of(entry: &Entry, file: &Path) -> Option<PathBuf> {
+        let argv = exec_argv(&entry.exec, &entry.icon, &entry.name, &file.to_string_lossy())?;
+        let command = rf_core::addrcmd::CommandLine { program: argv.first()?.clone(), args: String::new() };
+        crate::runcmd::find(&[command], Path::new("")).map(|found| found.exe)
+    }
+
     /// Starts one application of the list.
     pub fn launch(app: &App) -> anyhow::Result<()> {
-        let dirs = data_dirs();
-        let entry = entries_in(&dirs).into_iter().find(|e| e.id == app.id).ok_or_else(|| anyhow::anyhow!("{}: no application entry", app.id))?;
-        let file = dirs.iter().map(|d| d.join("applications").join(&entry.id)).find(|p| p.is_file()).unwrap_or_default();
+        let (entry, file) = entry_with_file(app).ok_or_else(|| anyhow::anyhow!("{}: no application entry", app.id))?;
         let argv = exec_argv(&entry.exec, &entry.icon, &entry.name, &file.to_string_lossy())
             .ok_or_else(|| anyhow::anyhow!("{}: empty Exec=", entry.id))?;
         spawn(&argv)
+    }
+
+    /// Where the application's program is, for "Show in folder" (an AppImage's own file, `/usr/bin/nautilus` for Files).
+    pub fn location(app: &App) -> Option<PathBuf> {
+        let (entry, file) = entry_with_file(app)?;
+        program_of(&entry, &file)
     }
 
     #[cfg(test)]
@@ -4358,6 +4377,12 @@ pub mod openrules {
 
     pub fn default_for(_path: &Path, _rules: &[OpenRule], _is_dir: impl Fn(&Path) -> bool) -> Option<String> { None }
     pub fn open(path: &Path) -> anyhow::Result<Opened> {
+        // A program file (an AppImage, a binary, an executable script) is started directly, as a double click on an .exe
+        // runs it on Windows. Handing it to the desktop's opener sent AppImages to GNOME Software or opened nothing.
+        if crate::runcmd::is_program_file(path) {
+            crate::shell::spawn_detached(path, std::iter::empty::<&std::ffi::OsStr>(), path.parent())?;
+            return Ok(Opened::Default);
+        }
         crate::shell::open(path)?;
         Ok(Opened::Default)
     }
@@ -4368,6 +4393,32 @@ pub mod openrules {
     /// The file goes over as one argument of its own, not through a quoted command line: a name may hold a quote.
     pub fn open_in(program: &str, file: &Path) -> anyhow::Result<()> {
         crate::shell::spawn_detached(Path::new(program), [file.as_os_str()], file.parent())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn an_executable_file_opens_by_running_it() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = std::env::temp_dir().join(format!("rf-openrules-run-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            let mark = base.join("ran");
+            let script = base.join("hello.sh");
+            std::fs::write(&script, format!("#!/bin/sh\necho ok > '{}'\n", mark.display())).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(open(&script).unwrap(), Opened::Default);
+            for _ in 0..100 {
+                if std::fs::read_to_string(&mark).is_ok_and(|c| c == "ok\n") {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert_eq!(std::fs::read_to_string(&mark).unwrap(), "ok\n");
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }
 

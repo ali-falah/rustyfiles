@@ -24,11 +24,8 @@ pub struct App {
     pub icon: Option<ShellIcon>,
 }
 
-/// The programs offered for `ext` (".txt"): the default first, then the ones the user added, then the rest, each
-/// once; hidden and removed ones are left out.
-pub fn handlers(ext: &str) -> Vec<App> {
-    let dirs = Dirs::from_env();
-    apps_for(ext, &dirs)
+fn with_icons(entries: Vec<Entry>, dirs: &Dirs) -> Vec<App> {
+    entries
         .into_iter()
         .map(|e| {
             let icon = find_icon(&e.icon, &dirs.data);
@@ -37,19 +34,34 @@ pub fn handlers(ext: &str) -> Vec<App> {
         .collect()
 }
 
+/// The programs offered for `ext` (".txt"): the default first, then the ones the user added, then the rest, each
+/// once; hidden and removed ones are left out.
+pub fn handlers(ext: &str) -> Vec<App> {
+    let dirs = Dirs::from_env();
+    with_icons(apps_for(ext, &dirs), &dirs)
+}
+
+/// The programs offered for a selection: a folder's are the desktop's programs for folders (`inode/directory`), a file's
+/// those for its type. A mixed selection or one without a common extension offers none.
+pub fn handlers_for_items(items: &[PathBuf]) -> Vec<App> {
+    let dirs = Dirs::from_env();
+    with_icons(apps_for_items(items, &dirs), &dirs)
+}
+
 /// "Choose another app": every program that opens files and is shown in the desktop's app list, by name, but the ones
 /// `handlers(ext)` offers already. Linux has no chooser of its own to hand this to (the portal's needs a window of the
 /// desktop's toolkit to sit on), so the menu lists them.
 pub fn other_apps(ext: &str) -> Vec<App> {
     let dirs = Dirs::from_env();
     let offered: Vec<String> = apps_for(ext, &dirs).into_iter().map(|e| e.name).collect();
-    others(&offered, all_apps(&dirs))
-        .into_iter()
-        .map(|e| {
-            let icon = find_icon(&e.icon, &dirs.data);
-            App { name: e.name, id: e.id, icon_location: e.icon, icon_index: 0, icon }
-        })
-        .collect()
+    with_icons(others(&offered, all_apps(&dirs)), &dirs)
+}
+
+/// [`other_apps`] for a selection, including folders and files without a common extension.
+pub fn other_apps_for_items(items: &[PathBuf]) -> Vec<App> {
+    let dirs = Dirs::from_env();
+    let offered: Vec<String> = apps_for_items(items, &dirs).into_iter().map(|e| e.name).collect();
+    with_icons(others(&offered, all_apps(&dirs)), &dirs)
 }
 
 /// The programs of `all` that open files and are not in `offered`, by name.
@@ -118,8 +130,23 @@ pub fn invoke(ext: &str, id: &str, items: &[PathBuf]) -> anyhow::Result<()> {
         .find(|e| e.id == id)
         .or_else(|| all_apps(&dirs).into_iter().find(|e| e.id == id))
         .ok_or_else(|| anyhow::anyhow!("no program {id:?} for {ext}"))?;
+    invoke_entry(&entry, items)
+}
+
+/// Opens `items` with the program `id` among those offered for their type (folders included) or any file-opening program.
+pub fn invoke_items(id: &str, items: &[PathBuf]) -> anyhow::Result<()> {
+    let dirs = Dirs::from_env();
+    let entry = apps_for_items(items, &dirs)
+        .into_iter()
+        .find(|e| e.id == id)
+        .or_else(|| all_apps(&dirs).into_iter().find(|e| e.id == id))
+        .ok_or_else(|| anyhow::anyhow!("no program {id:?}"))?;
+    invoke_entry(&entry, items)
+}
+
+fn invoke_entry(entry: &Entry, items: &[PathBuf]) -> anyhow::Result<()> {
     let dir = items.first().and_then(|p| p.parent()).map(Path::to_path_buf);
-    for argv in command_lines(&entry, items) {
+    for argv in command_lines(entry, items) {
         let (program, args) = argv.split_first().ok_or_else(|| anyhow::anyhow!("{}: empty Exec line", entry.id))?;
         crate::shell::spawn_detached(Path::new(program), args, dir.as_deref())?;
     }
@@ -180,6 +207,17 @@ pub(crate) struct Entry {
     pub no_display: bool,
 }
 
+/// The programs for a selection: folders use `inode/directory`; files use their common extension's type.
+fn apps_for_items(items: &[PathBuf], dirs: &Dirs) -> Vec<Entry> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    if items.iter().all(|p| p.is_dir()) {
+        return apps_for_mime("inode/directory", dirs);
+    }
+    ext_for_items(items).map(|ext| apps_for(&ext, dirs)).unwrap_or_default()
+}
+
 /// The programs for `ext`, in the order they are offered.
 pub(crate) fn apps_for(ext: &str, dirs: &Dirs) -> Vec<Entry> {
     // (the case stays: a case-sensitive glob is a different type, `*.C` against `*.c`)
@@ -188,7 +226,11 @@ pub(crate) fn apps_for(ext: &str, dirs: &Dirs) -> Vec<Entry> {
         return Vec::new();
     }
     let Some(mime) = mime_of(ext, &dirs.data) else { return Vec::new() };
-    let types = with_parents(&mime, &dirs.data);
+    apps_for_mime(&mime, dirs)
+}
+
+fn apps_for_mime(mime: &str, dirs: &Dirs) -> Vec<Entry> {
+    let types = with_parents(mime, &dirs.data);
     let lists = MimeApps::read(dirs);
     let lang = std::env::var("LC_ALL").or_else(|_| std::env::var("LC_MESSAGES")).or_else(|_| std::env::var("LANG")).unwrap_or_default();
 
@@ -607,6 +649,29 @@ mod tests {
         assert!(apps_for(".unknown", &dirs).is_empty());
         // (F4's text editor is plain text's first program: here the one the user added)
         assert_eq!(text_editor_in(&dirs).map(|e| e.name).as_deref(), Some("Pad"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_folder_is_offered_the_programs_for_folders() {
+        let root = scratch("folder");
+        let (cfg, data) = (root.join("config"), root.join("data"));
+        let apps = data.join("applications");
+        std::fs::create_dir_all(data.join("mime")).unwrap();
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        for (id, name) in [("files.desktop", "Files"), ("view.desktop", "Viewer"), ("ed.desktop", "Editor")] {
+            std::fs::write(apps.join(id), format!("[Desktop Entry]\nType=Application\nName={name}\nExec={id} %U\n")).unwrap();
+        }
+        std::fs::write(apps.join("mimeinfo.cache"), "[MIME Cache]\ninode/directory=files.desktop;view.desktop;\n").unwrap();
+        std::fs::write(cfg.join("mimeapps.list"), "[Default Applications]\ninode/directory=files.desktop\n").unwrap();
+        let dirs = Dirs { config: vec![cfg], data: vec![data] };
+        let folder = root.join("some folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let offered: Vec<String> = apps_for_items(&[folder], &dirs).into_iter().map(|e| e.name).collect();
+        assert_eq!(offered, ["Files", "Viewer"]);
+        let rest: Vec<String> = others(&offered, all_apps(&dirs)).into_iter().map(|e| e.name).collect();
+        assert_eq!(rest, ["Editor"], "a file program without a folder association is only among the others");
         let _ = std::fs::remove_dir_all(&root);
     }
 

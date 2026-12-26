@@ -547,10 +547,12 @@ pub mod dock {
     }
     pub mod startapps {
         use std::path::{Path, PathBuf};
-        pub fn launch(_app: &crate::apps::App) -> anyhow::Result<()> {
-            anyhow::bail!("not supported on Linux")
+        pub fn launch(app: &crate::apps::App) -> anyhow::Result<()> {
+            crate::apps::launch(app)
         }
-        pub fn location(_app: &crate::apps::App) -> Option<PathBuf> { None }
+        pub fn location(app: &crate::apps::App) -> Option<PathBuf> {
+            crate::apps::location(app)
+        }
         pub fn launch_as_admin(_app: &crate::apps::App) -> anyhow::Result<()> {
             anyhow::bail!("not supported on Linux")
         }

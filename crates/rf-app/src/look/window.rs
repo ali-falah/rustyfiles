@@ -587,13 +587,21 @@ impl LookWindow {
         crate::share::open(hwnd_of(window), vec![self.path.clone()], cx);
     }
 
-    fn open_with(&self) {
+    fn open_with(&self, window: &mut Window, cx: &mut Context<Self>) {
         let p = self.path.clone();
-        rf_win::sta::run(move |_| {
-            if let Err(e) = rf_win::shell::open_with(&p) {
-                log::warn!("look open with: {e:#}");
-            }
-        });
+        #[cfg(target_os = "linux")]
+        {
+            crate::ctx_menu::choose_open_with(vec![p], window.mouse_position(), window, cx);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (window, cx);
+            rf_win::sta::run(move |_| {
+                if let Err(e) = rf_win::shell::open_with(&p) {
+                    log::warn!("look open with: {e:#}");
+                }
+            });
+        }
     }
 
     fn drag_out(&self) {
@@ -676,7 +684,7 @@ impl LookWindow {
             // (the menu's "Open with" picture: the arrow out of a square looked the same as Open's, Discord thread 1578286199330836593)
             .child(
                 self.button("look-openwith", L::LayoutGrid, t!("Birlikte aç").into(), false, p)
-                    .on_click(cx.listener(|v, _, _, _| v.open_with())),
+                    .on_click(cx.listener(|v, _, window, cx| v.open_with(window, cx))),
             )
             .child(self.button("look-open", L::ExternalLink, run_tip, false, p).on_click(cx.listener(|v, _, window, _| {
                 v.open_file();

@@ -138,7 +138,16 @@ fn start_menu_job(target: ShellTarget, pkg_items: Vec<PathBuf>, background: bool
     let (tx_ow, open_with) = oneshot::channel();
     let ext = rf_win::openwith::ext_for_items(&pkg_items);
     std::thread::spawn(move || {
-        let handlers = ext.as_deref().map(rf_win::openwith::handlers).unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        let handlers = {
+            let _ = ext;
+            rf_win::openwith::handlers_for_items(&pkg_items)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let handlers = {
+            let _ = &pkg_items;
+            ext.as_deref().map(rf_win::openwith::handlers).unwrap_or_default()
+        };
         let _ = tx_ow.send(handlers);
     });
     MenuJob { first, later, open_with }
@@ -288,6 +297,8 @@ impl FolderView {
         // background task as the handlers: `programs_for` is a registry read, `get_image` a
         // shell call, and neither may run on the UI executor this coroutine runs on.
         let ow_first = if background { None } else { items.first().cloned() };
+        let ow_list = ow_items.clone();
+        #[cfg(not(target_os = "linux"))]
         let others_ext = ow_ext.clone();
         cx.spawn(async move |_, cx| {
             let (apps, own, others) = cx
@@ -304,9 +315,9 @@ impl FolderView {
                         .collect();
                     // Linux has no chooser to hand "Choose another app" to: its programs are a submenu, read here too
                     #[cfg(target_os = "linux")]
-                    let others = others_ext.as_deref().map(rf_win::openwith::other_apps).unwrap_or_default();
+                    let others = rf_win::openwith::other_apps_for_items(&ow_list);
                     #[cfg(not(target_os = "linux"))]
-                    let others: Vec<rf_win::openwith::App> = { let _ = others_ext; Vec::new() };
+                    let others: Vec<rf_win::openwith::App> = { let _ = (&others_ext, &ow_list); Vec::new() };
                     (apps, own, others)
                 })
                 .await;
@@ -596,7 +607,7 @@ impl FolderView {
                 })));
             }
         }
-        if has_files {
+        if has_files || (cfg!(target_os = "linux") && !items.is_empty()) {
             let icon = icon(L::LayoutGrid);
             v.push(Item::Sub { hint: None,
                 mnemonic: None,
@@ -2971,22 +2982,30 @@ fn open_with_pending(me: &Me, own: Vec<OwnProgram>, ext: Option<String>, apps: V
             Item::action(label, picture, act(me, move |v, window, cx| v.open_selection_in(program.clone(), window, cx)))
         })
         .collect();
-    match &ext {
-        Some(ext) => {
-            if !apps.is_empty() && !rows.is_empty() {
-                rows.push(Item::Separator);
-            }
-            for app in &apps {
-                rows.push(open_with_row(app, ext.clone(), items.clone(), cx));
-            }
+    #[cfg(target_os = "linux")]
+    let show_apps = !apps.is_empty();
+    #[cfg(not(target_os = "linux"))]
+    let show_apps = ext.is_some() && !apps.is_empty();
+    if show_apps {
+        if !rows.is_empty() {
+            rows.push(Item::Separator);
         }
-        None => {}
+        for app in &apps {
+            rows.push(open_with_row(app, ext.clone().unwrap_or_default(), items.clone(), cx));
+        }
     }
-    if let (false, Some(ext)) = (others.is_empty(), ext.as_ref()) {
-        let rows_of_others: Vec<Item> = others.iter().map(|app| open_with_row(app, ext.clone(), items.clone(), cx)).collect();
+    #[cfg(target_os = "linux")]
+    let can_list_others = !others.is_empty();
+    #[cfg(not(target_os = "linux"))]
+    let can_list_others = !others.is_empty() && ext.is_some();
+    if can_list_others {
+        let rows_of_others: Vec<Item> = others
+            .iter()
+            .map(|app| open_with_row(app, ext.clone().unwrap_or_default(), items.clone(), cx))
+            .collect();
         rows.push(Item::sub(t!("Başka bir uygulama seç"), icon(L::LayoutGrid), rows_of_others));
     } else {
-        rows.push(Item::action(t!("Başka bir uygulama seç"), icon(L::LayoutGrid), act(me, |v, _, cx| v.open_with(cx))));
+        rows.push(Item::action(t!("Başka bir uygulama seç"), icon(L::LayoutGrid), act(me, |v, w, cx| v.open_with(w, cx))));
     }
     Pending::Ready(Rc::new(rows))
 }
@@ -3001,13 +3020,56 @@ fn open_with_row(app: &rf_win::openwith::App, ext: String, items: Vec<PathBuf>, 
         // an item inside an archive is extracted first (issue 2995)
         crate::archive_view::with_real_items(cx, items, move |real| {
             rf_win::sta::run(move |_| {
-                if let Err(e) = rf_win::openwith::invoke(&ext, &id, &real) {
+                #[cfg(target_os = "linux")]
+                let opened = {
+                    let _ = &ext;
+                    rf_win::openwith::invoke_items(&id, &real)
+                };
+                #[cfg(not(target_os = "linux"))]
+                let opened = rf_win::openwith::invoke(&ext, &id, &real);
+                if let Err(e) = opened {
                     log::warn!("open with {id:?}: {e:#}");
                 }
             });
             Ok(())
         });
     })
+}
+
+/// Linux: an in-app menu to choose the program for `items` (folders included), since the desktop has no "Open with"
+/// dialog to call. The programs offered for the items' type come first, then the rest.
+#[cfg(target_os = "linux")]
+pub(crate) fn choose_open_with(items: Vec<PathBuf>, pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    if items.is_empty() {
+        return;
+    }
+    let handle = window.window_handle();
+    let load = items.clone();
+    cx.spawn(async move |cx| {
+        let (apps, others) = cx
+            .background_spawn(async move {
+                (rf_win::openwith::handlers_for_items(&load), rf_win::openwith::other_apps_for_items(&load))
+            })
+            .await;
+        let _ = cx.update_window(handle, |_, window, cx| {
+            let mut rows: Vec<Item> = Vec::new();
+            for app in &apps {
+                rows.push(open_with_row(app, String::new(), items.clone(), cx));
+            }
+            if !apps.is_empty() && !others.is_empty() {
+                rows.push(Item::Separator);
+            }
+            for app in &others {
+                rows.push(open_with_row(app, String::new(), items.clone(), cx));
+            }
+            if rows.is_empty() {
+                log::warn!("open with: no application offers {:?}", items);
+                return;
+            }
+            fluent_menu::show_context(Menu { quick: Vec::new(), items: rows }, pos, window, cx);
+        });
+    })
+    .detach();
 }
 
 /// Turns the shell menu into our three lazy lists: "Show more options" (what is left after

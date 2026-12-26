@@ -2457,7 +2457,9 @@ impl FolderView {
 
     /// Windows' own chooser for the selected file. An item inside an archive is extracted
     /// first so the chooser is given a real file (issue 2995).
-    pub fn open_with(&self, cx: &mut App) {
+    #[cfg(not(target_os = "linux"))]
+    pub fn open_with(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = window;
         if let Some(p) = self.selection_paths().into_iter().next() {
             crate::archive_view::with_real_items(cx, vec![p], move |real| {
                 if let Some(p) = real.into_iter().next() {
@@ -2468,6 +2470,27 @@ impl FolderView {
                 Ok(())
             });
         }
+    }
+
+    /// Linux: the in-app chooser for the selected items. An item inside an archive is extracted first.
+    #[cfg(target_os = "linux")]
+    pub fn open_with(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.selection_paths();
+        if items.is_empty() {
+            return;
+        }
+        let pos = window.mouse_position();
+        let (tx, rx) = oneshot::channel::<Vec<PathBuf>>();
+        crate::archive_view::with_real_items(cx, items, move |real| {
+            let _ = tx.send(real);
+            Ok(())
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            if let Ok(real) = rx.await {
+                let _ = cx.update(|window, cx| crate::ctx_menu::choose_open_with(real, pos, window, cx));
+            }
+        })
+        .detach();
     }
 }
 
