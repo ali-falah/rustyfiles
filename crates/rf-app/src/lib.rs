@@ -380,6 +380,10 @@ pub(crate) fn file_dialogs_turned_off_by_hand() -> bool {
     file_dialogs_off_mark().is_some_and(|mark| mark.exists())
 }
 
+#[cfg(not(windows))]
+pub(crate) fn dialog_registration(_mode: DialogReg) -> anyhow::Result<bool> { Ok(false) }
+
+#[cfg(windows)]
 /// Brings the Open/Save dialog registration in line with this build. The registered DLL is a copy of the one next to this exe,
 /// kept at a stable path outside the install folder (`%LocalAppData%\rustyfiles\dialog\rustyfiles_dialog.dll`) so MSIX apps that
 /// cache COM registrations in private registry hives don't break when an update deletes the previous version's folder (issue 5600).
@@ -423,6 +427,7 @@ pub(crate) fn dialog_registration(mode: DialogReg) -> anyhow::Result<bool> {
 
 /// Deletes the copies under `root` except those in `keep` (one registered now: another build may have just registered it). A copy
 /// whose DLL an app has loaded stays whole, so the loaded DLL still finds rustyfiles-exe.txt.
+#[cfg(windows)]
 fn delete_old_copies(root: &std::path::Path, keep: &[PathBuf]) {
     let same = |a: &std::path::Path, b: &std::path::Path| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy());
     let Ok(rd) = std::fs::read_dir(root) else { return };
@@ -558,6 +563,7 @@ fn store_leaves_something() -> bool {
 }
 
 /// This build's copy of the dialog DLL at the stable path under `root`, with `rustyfiles-exe.txt` beside it.
+#[cfg(windows)]
 fn dialog_copy(root: &std::path::Path) -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let src = exe.with_file_name(rf_win::dialog_reg::DLL_NAME);
@@ -565,6 +571,7 @@ fn dialog_copy(root: &std::path::Path) -> Option<String> {
     stage_dialog_dll(root, &src, &exe_text)
 }
 
+#[cfg(windows)]
 fn files_identical(a: &std::path::Path, b: &std::path::Path) -> bool {
     let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
         return false;
@@ -572,12 +579,14 @@ fn files_identical(a: &std::path::Path, b: &std::path::Path) -> bool {
     ma.len() == mb.len() && matches!((std::fs::read(a), std::fs::read(b)), (Ok(ba), Ok(bb)) if ba == bb)
 }
 
+#[cfg(windows)]
 fn write_exe_sidecar(path: &std::path::Path, exe_text: &str) {
     if std::fs::read_to_string(path).ok().as_deref() != Some(exe_text) {
         let _ = std::fs::write(path, exe_text);
     }
 }
 
+#[cfg(windows)]
 fn unique_retired_dir(root: &std::path::Path, len: u64, stamp: u64) -> PathBuf {
     let base = root.join(format!("old-{len:x}-{stamp:x}"));
     if !base.exists() {
@@ -592,6 +601,7 @@ fn unique_retired_dir(root: &std::path::Path, len: u64, stamp: u64) -> PathBuf {
     base
 }
 
+#[cfg(windows)]
 fn stage_versioned_dialog_dll(root: &std::path::Path, src: &std::path::Path, exe_text: &str, len: u64, stamp: u64) -> Option<String> {
     let dir = root.join(format!("{}-{len:x}-{stamp:x}", env!("CARGO_PKG_VERSION")));
     let dst = dir.join(rf_win::dialog_reg::DLL_NAME);
@@ -606,6 +616,7 @@ fn stage_versioned_dialog_dll(root: &std::path::Path, src: &std::path::Path, exe
     Some(dst.display().to_string())
 }
 
+#[cfg(windows)]
 fn stage_dialog_dll(root: &std::path::Path, src: &std::path::Path, exe_text: &str) -> Option<String> {
     let meta = std::fs::metadata(src).ok()?;
     let stamp = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
@@ -657,10 +668,11 @@ fn stage_dialog_dll(root: &std::path::Path, src: &std::path::Path, exe_text: &st
 
 /// A lock across processes: a file held open with no sharing. Waits up to three seconds for it, then goes on without it (better
 /// than never registering).
+#[cfg(windows)]
 struct FileLock(#[allow(dead_code)] Option<std::fs::File>);
 
+#[cfg(windows)]
 impl FileLock {
-    #[cfg(windows)]
     fn take(path: &std::path::Path) -> FileLock {
         use std::os::windows::fs::OpenOptionsExt as _;
         for _ in 0..60 {
@@ -669,11 +681,6 @@ impl FileLock {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        FileLock(None)
-    }
-
-    #[cfg(not(windows))]
-    fn take(_path: &std::path::Path) -> FileLock {
         FileLock(None)
     }
 }
@@ -694,9 +701,6 @@ fn grant_app_packages(dir: &std::path::Path) {
         .creation_flags(CREATE_NO_WINDOW)
         .status();
 }
-
-#[cfg(not(windows))]
-fn grant_app_packages(_dir: &std::path::Path) {}
 
 #[cfg(all(test, windows))]
 mod grant_tests {
@@ -780,22 +784,36 @@ fn open_main_window_in_front_with_start(
     cx: &mut App,
 ) -> Option<rf_win::switcher::activate::Outcome> {
     let (handle, ws) = open_main_window_handle(start, None, bounds, cx)?;
-    let hwnd = handle.update(cx, |_, window, _| look::window::hwnd_of(window)).ok().filter(|h| *h != 0)?;
-    let outcome = rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd);
-    let _ = handle.update(cx, |_, window, _| {
+    #[cfg(target_os = "linux")]
+    {
+        // Linux has no HWND (hwnd_of is 0): returning None here made the second-launch hand-over answer "no" even though
+        // this window had just opened. The sender then retried six times (a window per retry) and started its own instance.
         let ws = ws.clone();
-        // Once the first frame draws (and any closing context-menu popup finishes destroying on the
-        // next loop turn), ensure the new window keeps foreground if our app still owns it and focus
-        // its active folder view so keyboard input works right away.
-        window.on_next_frame(move |window, cx| {
-            let hwnd = look::window::hwnd_of(window);
-            if hwnd != 0 && !rf_win::window::is_foreground(hwnd) && rf_win::window::app_in_front() {
-                rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd);
-            }
-            ws.update(cx, |ws, cx| ws.focus_active(window, cx));
+        let _ = handle.update(cx, |_, window, _| {
+            window.activate_window();
+            window.on_next_frame(move |window, cx| ws.update(cx, |ws, cx| ws.focus_active(window, cx)));
         });
-    });
-    Some(outcome)
+        Some(rf_win::switcher::activate::Outcome::Gone)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let hwnd = handle.update(cx, |_, window, _| look::window::hwnd_of(window)).ok().filter(|h| *h != 0)?;
+        let outcome = rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd);
+        let _ = handle.update(cx, |_, window, _| {
+            let ws = ws.clone();
+            // Once the first frame draws (and any closing context-menu popup finishes destroying on the
+            // next loop turn), ensure the new window keeps foreground if our app still owns it and focus
+            // its active folder view so keyboard input works right away.
+            window.on_next_frame(move |window, cx| {
+                let hwnd = look::window::hwnd_of(window);
+                if hwnd != 0 && !rf_win::window::is_foreground(hwnd) && rf_win::window::app_in_front() {
+                    rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd);
+                }
+                ws.update(cx, |ws, cx| ws.focus_active(window, cx));
+            });
+        });
+        Some(outcome)
+    }
 }
 
 /// Starts main-process background services (Explorer window catch, Win+E keylayer, state pipe, Dock, organizer, Ferry)
@@ -1170,8 +1188,43 @@ mod elevated_handoff_tests {
     }
 }
 
-/// The file a command line asks to be shown selected: Explorer's `/select,<file>` (or `-select,`, and `/select, <file>` with the path as
-/// the next argument), or `--select <file>` / `--select=<file>` (issue 848). Quotes and spaces around the path are dropped.
+/// Whether `s` is the freedesktop trash URI that GNOME's desktop icons pass to the file manager service.
+#[cfg(target_os = "linux")]
+fn is_trash_uri(s: &str) -> bool {
+    let s = s.trim().trim_matches('"');
+    s.eq_ignore_ascii_case("trash:///") || s.eq_ignore_ascii_case("trash://")
+}
+
+/// One `org.freedesktop.FileManager1` URI as the message our launch routing already understands (`shell:RecycleBinFolder`,
+/// Home, a folder path, or `select:` for a file). Only local file URIs and the trash are handled.
+#[cfg(target_os = "linux")]
+fn file_manager_uri_message(uri: &str) -> Option<String> {
+    let uri = uri.trim();
+    if is_trash_uri(uri) {
+        return Some("shell:RecycleBinFolder".to_string());
+    }
+    let decoded = decode_file_uri_arg(uri);
+    let path = PathBuf::from(&decoded);
+    if !path.is_absolute() {
+        return None;
+    }
+    if dirs::home_dir().is_some_and(|home| home == path) {
+        return Some(rf_core::history::HOME_SHELL_PARSING.to_string());
+    }
+    if path.is_dir() {
+        return Some(decoded);
+    }
+    if path.exists() {
+        return Some(format!("{}{}", workspace::SELECT_PREFIX, decoded));
+    }
+    Some(decoded)
+}
+
+#[cfg(target_os = "linux")]
+fn file_manager_uri_messages(uris: &[String]) -> Vec<String> {
+    uris.iter().filter_map(|u| file_manager_uri_message(u)).collect()
+}
+
 /// Decodes a `file://` URI (as passed by desktop `%U` launchers, `xdg-open`, and browsers on Linux)
 /// into a local filesystem path; non-`file://` arguments are returned unchanged.
 fn decode_file_uri_arg(s: &str) -> String {
@@ -1202,6 +1255,8 @@ fn decode_file_uri_arg(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The file a command line asks to be shown selected: Explorer's `/select,<file>` (or `-select,`, and `/select, <file>` with the path as
+/// the next argument), or `--select <file>` / `--select=<file>` (issue 848). Quotes and spaces around the path are dropped.
 fn select_arg(args: &[String]) -> Option<String> {
     let clean = |s: &str| Some(decode_file_uri_arg(s.trim().trim_matches('"'))).filter(|s| !s.is_empty());
     let first = args.first()?;
@@ -1264,6 +1319,26 @@ mod select_arg_tests {
         assert_eq!(sel(&["--select"]), None, "no path");
         assert_eq!(sel(&[r"C:\work"]), None, "a folder alone is not a selection");
         assert_eq!(sel(&[]), None);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod file_manager_uri_tests {
+    #[test]
+    fn desktop_uris_become_launch_messages_for_folders_files_and_trash() {
+        use super::file_manager_uri_message;
+        assert_eq!(file_manager_uri_message("trash:///").as_deref(), Some("shell:RecycleBinFolder"));
+        assert_eq!(file_manager_uri_message("TRASH:///").as_deref(), Some("shell:RecycleBinFolder"));
+        assert_eq!(file_manager_uri_message("file:///tmp").as_deref(), Some("/tmp"));
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(file_manager_uri_message(&format!("file://{}", home.display())).as_deref(), Some(rf_core::history::HOME_SHELL_PARSING));
+        let tmp = std::env::temp_dir().join(format!("rf-fm-uri-{}.txt", std::process::id()));
+        std::fs::write(&tmp, b"x").unwrap();
+        let uri = format!("file://{}", tmp.display());
+        assert_eq!(file_manager_uri_message(&uri), Some(format!("{}{}", super::workspace::SELECT_PREFIX, tmp.display())));
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(file_manager_uri_message("https://example.com"), None);
+        assert_eq!(file_manager_uri_message("smb://server/share"), None);
     }
 }
 
@@ -1559,6 +1634,8 @@ pub fn main() {
     let no_window = std::env::args().nth(1).as_deref() == Some(search_pipe::START_ARG);
     // the start at sign-in: no window (see background::START_ARG)
     let background_start = std::env::args().nth(1).as_deref() == Some(background::START_ARG);
+    // D-Bus activation of org.freedesktop.FileManager1: no window until the desktop asks for a folder (the first click)
+    let file_manager_service = std::env::args().nth(1).as_deref() == Some("--file-manager-service");
     if bar_preview || dock {
         quick_search::disable_hotkey();
     }
@@ -1570,9 +1647,16 @@ pub fn main() {
     }
     let arg = std::env::args()
         .nth(1)
-        .map(|a| decode_file_uri_arg(a.trim().trim_matches('"')))
+        .map(|a| {
+            let a = a.trim().trim_matches('"');
+            #[cfg(target_os = "linux")]
+            if is_trash_uri(a) {
+                return "shell:RecycleBinFolder".to_string();
+            }
+            decode_file_uri_arg(a)
+        })
         .filter(|a| !a.is_empty());
-    let arg = arg.filter(|_| !open_look_settings && pick.is_none() && !bar_preview && !quick_search && !dock && !no_window && !background_start && !snip_only);
+    let arg = arg.filter(|_| !open_look_settings && pick.is_none() && !bar_preview && !quick_search && !dock && !no_window && !background_start && !file_manager_service && !snip_only);
     // jump list task "New window"
     let new_window = arg.as_deref() == Some(rf_win::jumplist::NEW_WINDOW_ARG);
     // `--downloads`: HyperDownload's window (a running rustyfiles opens it; a first start opens it beside its own window)
@@ -1809,7 +1893,7 @@ pub fn main() {
         _ if downloads_window => downloads_view::LAUNCH_ARG.to_string(),
         _ if quick_search => quick_search::LAUNCH_ARG.to_string(),
         _ if hd_follow.is_some() => format!("{}{}", hyperdownload::FOLLOW_PREFIX, hd_follow.as_deref().unwrap_or_default()),
-        _ if no_window || background_start => search_pipe::START_MSG.to_string(),
+        _ if no_window || background_start || file_manager_service => search_pipe::START_MSG.to_string(),
         _ if select.is_some() => format!("{}{}", workspace::SELECT_PREFIX, select.as_deref().unwrap_or_default()),
         _ if win_e => workspace::WIN_E_ARG.to_string(),
         Some(Location::Path(p)) => p.to_string_lossy().into_owned(),
@@ -1946,6 +2030,18 @@ pub fn main() {
             let _ = launch_tx.unbounded_send((m, ack));
         });
     }
+    #[cfg(target_os = "linux")]
+    if primary_instance {
+        // GNOME desktop icons open folders and Trash through org.freedesktop.FileManager1 rather than the default MIME handler:
+        // own that name while rustyfiles is the default, or the desktop keeps calling the previous (or a deleted) file manager.
+        let tx = ipc_tx.clone();
+        rf_win::filemanager1::install(move |uris| {
+            for msg in file_manager_uri_messages(&uris) {
+                let _ = tx.unbounded_send(msg);
+            }
+        });
+        rf_win::filemanager1::set_active(file_manager_service || rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES));
+    }
 
     // a drag of files that live inside the source (a mail's attachment, a browser's image) is dropped as files (see rf_win::vfiles)
     gpui_platform_windows::dnd_hint::set_virtual_reader(rf_win::vfiles::drag_paths);
@@ -2047,6 +2143,10 @@ pub fn main() {
             None if background_start => {
                 start_mark("started in the background");
                 fast_start::remember(cx);
+            }
+            // D-Bus activation of the file manager service: no window until a ShowFolders/ShowItems request arrives
+            None if file_manager_service => {
+                start_mark("file manager service started");
             }
             None => {
                 installer::count_start(cx);

@@ -272,10 +272,20 @@ pub mod ctxmenu {
 }
 
 pub mod default_fm {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     pub const APP_NAME: &str = "rustyfiles";
     pub const CLASSES: &str = "";
+    /// The installed package's desktop file id (packaging/linux/rustyfiles.desktop). A user copy is written when the app runs
+    /// from somewhere else (a build folder or an AppImage) so the default points at the running program.
+    pub const DESKTOP_ID: &str = "rustyfiles.desktop";
+    /// The id older builds wrote into ~/.local/share/applications; kept only to recognise and clean up after them.
+    const LEGACY_DESKTOP_ID: &str = "com.rustyfiles.linux.desktop";
+    const MARKER: &str = "X-RustyFiles-Generated=true";
+    const SERVICE_FILE: &str = "org.freedesktop.FileManager1.service";
+    const SERVICE_MARKER: &str = "# X-RustyFiles-Generated=true";
+    const DEFAULT_SECTION: &str = "[Default Applications]";
+    const ADDED_SECTION: &str = "[Added Associations]";
 
     #[derive(Debug, Clone)]
     pub struct OtherHandler {
@@ -284,43 +294,223 @@ pub mod default_fm {
         pub program_exists: bool,
     }
 
-    // The default file manager on Linux is the program of `inode/directory` in mimeapps.list, set with `xdg-mime` (issue 2).
-    pub const DESKTOP_ID: &str = "com.rustyfiles.linux.desktop";
+    fn is_ours(id: &str) -> bool { id == DESKTOP_ID || id == LEGACY_DESKTOP_ID }
+    fn config_dir() -> Option<PathBuf> { dirs::config_dir() }
+    fn data_dir() -> Option<PathBuf> { dirs::data_dir() }
 
-    fn query() -> Option<String> {
-        let out = std::process::Command::new("xdg-mime").args(["query", "default", "inode/directory"]).output().ok()?;
-        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    }
-    pub fn is_enabled(_classes: &str) -> bool { query().is_some_and(|d| d == DESKTOP_ID) }
-
-    fn installed_entry() -> bool {
-        let mut roots = vec![dirs::data_dir().unwrap_or_default()];
+    fn data_roots() -> Vec<PathBuf> {
+        let mut v = vec![data_dir().unwrap_or_default()];
         let sys = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
-        roots.extend(sys.split(':').map(PathBuf::from));
-        roots.iter().any(|d| d.join("applications").join(DESKTOP_ID).is_file())
+        v.extend(sys.split(':').filter(|s| !s.is_empty()).map(PathBuf::from));
+        v
     }
 
-    /// The desktop entry, written for this user when no package installed one (a build run from its folder).
+    fn entry_exists(id: &str) -> bool { data_roots().iter().any(|d| d.join("applications").join(id).is_file()) }
+
+    /// Whether rustyfiles is the folder handler: read from the user's/desktop's mimeapps lists, not `xdg-mime query` (that
+    /// script's desktop-file check fails on a quoted Exec path, which is why the switch used to fall back to Off).
+    pub fn is_enabled(_classes: &str) -> bool {
+        crate::openwith::default_app("inode/directory").is_some_and(|id| is_ours(&id) && entry_exists(&id))
+    }
+
+    /// `exe` as the Exec program: plain when it has only path characters (xdg-mime's checker understands it), else quoted
+    /// and escaped by the Desktop Entry rules.
+    fn exec_field(exe: &str) -> String {
+        let simple = !exe.is_empty() && exe.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '+' | '-'));
+        if simple {
+            exe.to_string()
+        } else {
+            crate::dialogs::exec_arg(Path::new(exe)).unwrap_or_else(|| exe.to_string())
+        }
+    }
+
+    /// The desktop entry for a build without an installed one (or an AppImage), with its program and folder MIME type.
     pub fn entry_text(exe: &str) -> String {
         format!(
-            "[Desktop Entry]\nType=Application\nName=RustyFiles\nGenericName=File Manager\nExec=\"{exe}\" %U\nIcon=rustyfiles\nTerminal=false\nCategories=System;FileTools;FileManager;Utility;Core;\nMimeType=inode/directory;\nStartupWMClass=com.rustyfiles.linux\n"
+            "[Desktop Entry]\nType=Application\nVersion=1.0\nName=RustyFiles\nGenericName=File Manager\nComment=File manager that never waits on the disk\nExec={} %U\nIcon=rustyfiles\nTerminal=false\nCategories=System;FileTools;FileManager;Utility;Core;\nMimeType=inode/directory;\nStartupWMClass=com.rustyfiles.linux\n{MARKER}\n",
+            exec_field(exe)
         )
     }
 
-    pub fn enable(exe: &str, _classes: &str) -> anyhow::Result<()> {
-        let appimage = std::env::var("APPIMAGE").ok().filter(|v| !v.is_empty());
-        let launch = appimage.as_deref().unwrap_or(exe);
-        if appimage.is_some() || !installed_entry() {
-            let dir = dirs::data_dir().ok_or_else(|| anyhow::anyhow!("no data folder"))?.join("applications");
-            std::fs::create_dir_all(&dir)?;
-            std::fs::write(dir.join(DESKTOP_ID), entry_text(launch))?;
+    /// The D-Bus activation entry GNOME's desktop icons use to open folders and the trash through `org.freedesktop.FileManager1`.
+    fn service_text(exe: &str) -> String {
+        format!("{SERVICE_MARKER}\n[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec={} --file-manager-service\n", exec_field(exe))
+    }
+
+    /// The program from the `Exec=` line of a D-Bus service entry (quotes and one level of backslash escaping handled).
+    fn service_exec_program(text: &str) -> Option<String> {
+        let raw = text.lines().find_map(|l| l.trim().strip_prefix("Exec="))?.trim();
+        if let Some(rest) = raw.strip_prefix('"') {
+            let mut out = String::new();
+            let mut chars = rest.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => break,
+                    '\\' => out.push(chars.next()?),
+                    _ => out.push(c),
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        } else {
+            raw.split_whitespace().next().map(str::to_string)
         }
-        let ok = std::process::Command::new("xdg-mime")
-            .args(["default", DESKTOP_ID, "inode/directory"])
-            .status()
-            .map_err(|e| anyhow::anyhow!("xdg-mime (xdg-utils) could not be started: {e}"))?
-            .success();
-        anyhow::ensure!(ok, "xdg-mime could not set the default file manager");
+    }
+
+    /// Whether the program named by a service entry is still on this machine. A previous handler that was uninstalled must not
+    /// be put back: desktop folders and Trash would then fail again instead of using the system's file manager.
+    fn service_target_exists(text: &str) -> bool {
+        let Some(program) = service_exec_program(text) else { return false };
+        if program.contains('/') { Path::new(&program).is_file() } else { crate::on_path(&program) }
+    }
+
+    /// Removes a generated or broken user-level `FileManager1` service entry (a stale entry overrides the system's working one
+    /// and breaks every desktop folder/Trash click).
+    fn cleanup_service_file(data: &Path) -> bool {
+        let dir = data.join("dbus-1/services");
+        let path = dir.join(SERVICE_FILE);
+        let Ok(text) = std::fs::read_to_string(&path) else { return false };
+        if text.contains(SERVICE_MARKER) {
+            remove_service_file(data);
+            return true;
+        }
+        if !service_target_exists(&text) {
+            log::warn!("default file manager: removing broken D-Bus file manager service {}", path.display());
+            let _ = std::fs::remove_file(&path);
+            return true;
+        }
+        false
+    }
+
+    /// Writes our D-Bus activation entry, keeping any previous working handler's file as a backup to restore when turned off.
+    /// Returns whether the file changed.
+    fn ensure_service_file(data: &Path, exe: &str) -> bool {
+        let dir = data.join("dbus-1/services");
+        let path = dir.join(SERVICE_FILE);
+        let backup = dir.join(format!("{SERVICE_FILE}.rustyfiles-backup"));
+        let text = service_text(exe);
+        if let Ok(old) = std::fs::read_to_string(&path) {
+            if old == text {
+                return false;
+            }
+            if !old.contains(SERVICE_MARKER) && service_target_exists(&old) && !backup.exists() {
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(&backup, old);
+            }
+        }
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            log::warn!("default file manager: {}: {e}", dir.display());
+            return false;
+        }
+        let part = dir.join(format!(".{SERVICE_FILE}.part"));
+        if let Err(e) = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, &path)) {
+            let _ = std::fs::remove_file(&part);
+            log::warn!("default file manager: {}: {e}", path.display());
+            return false;
+        }
+        true
+    }
+
+    /// Removes our D-Bus activation entry and puts the previous one back only when it still works.
+    fn remove_service_file(data: &Path) {
+        let dir = data.join("dbus-1/services");
+        let path = dir.join(SERVICE_FILE);
+        let backup = dir.join(format!("{SERVICE_FILE}.rustyfiles-backup"));
+        let ours = std::fs::read_to_string(&path).is_ok_and(|t| t.contains(SERVICE_MARKER));
+        if ours {
+            let _ = std::fs::remove_file(&path);
+            if backup.exists() {
+                if std::fs::read_to_string(&backup).is_ok_and(|t| service_target_exists(&t)) {
+                    let _ = std::fs::rename(&backup, &path);
+                } else {
+                    let _ = std::fs::remove_file(&backup);
+                }
+            }
+        }
+    }
+
+    /// `text` with `mimeapps.list` section `section` naming `id` first for `inode/directory` and the previous handlers kept
+    /// after it, so turning the switch off restores them.
+    fn set_association(text: &str, section: &str, id: &str) -> String {
+        let mut out = String::new();
+        let mut in_section = false;
+        let mut seen_section = false;
+        let mut done = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                if in_section && !done {
+                    out.push_str(&format!("inode/directory={id};\n"));
+                    done = true;
+                }
+                in_section = trimmed == section;
+                if in_section {
+                    seen_section = true;
+                }
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+            if in_section && let Some(rest) = trimmed.strip_prefix("inode/directory=") {
+                if !done {
+                    let rest: Vec<&str> = rest.split(';').map(str::trim).filter(|d| !d.is_empty() && !is_ours(d)).collect();
+                    let mut ids = vec![id];
+                    ids.extend(rest);
+                    out.push_str(&format!("inode/directory={};\n", ids.join(";")));
+                    done = true;
+                }
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        if in_section && !done {
+            out.push_str(&format!("inode/directory={id};\n"));
+        }
+        if !seen_section {
+            if !out.is_empty() && !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+            out.push_str(section);
+            out.push('\n');
+            out.push_str(&format!("inode/directory={id};\n"));
+        }
+        out
+    }
+
+    fn enable_in(config: &Path, data: &Path, exe: &str) -> anyhow::Result<()> {
+        let apps = data.join("applications");
+        std::fs::create_dir_all(&apps)?;
+        // (written beside it and renamed: a launcher never reads half an entry)
+        let entry = apps.join(DESKTOP_ID);
+        let part = apps.join(format!(".{DESKTOP_ID}.part"));
+        std::fs::write(&part, entry_text(exe)).and_then(|()| std::fs::rename(&part, &entry)).map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            anyhow::anyhow!("{}: {e}", entry.display())
+        })?;
+        // (an entry from the older builds had the old id and no marker; remove it if it is plainly ours)
+        let legacy = apps.join(LEGACY_DESKTOP_ID);
+        if let Ok(t) = std::fs::read_to_string(&legacy)
+            && t.contains("Name=RustyFiles")
+            && t.contains("StartupWMClass=com.rustyfiles.linux")
+        {
+            let _ = std::fs::remove_file(&legacy);
+        }
+        let path = config.join("mimeapps.list");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let new = set_association(&set_association(&text, DEFAULT_SECTION, DESKTOP_ID), ADDED_SECTION, DESKTOP_ID);
+        if new != text || !path.is_file() {
+            std::fs::create_dir_all(config)?;
+            std::fs::write(&path, new)?;
+        }
+        let _ = ensure_service_file(data, exe);
+        Ok(())
+    }
+
+    pub fn enable(exe: &str, _classes: &str) -> anyhow::Result<()> {
+        let config = config_dir().ok_or_else(|| anyhow::anyhow!("no configuration folder"))?;
+        let data = data_dir().ok_or_else(|| anyhow::anyhow!("no data folder"))?;
+        enable_in(&config, &data, exe)?;
+        crate::filemanager1::set_active(true);
         Ok(())
     }
 
@@ -329,8 +519,8 @@ pub mod default_fm {
     pub fn without_us(text: &str) -> String {
         let mut out = String::new();
         for line in text.lines() {
-            if let Some(list) = line.trim().strip_prefix("inode/directory=").filter(|l| l.split(';').any(|d| d == DESKTOP_ID)) {
-                let rest: Vec<&str> = list.split(';').filter(|d| !d.is_empty() && *d != DESKTOP_ID).collect();
+            if let Some(list) = line.trim().strip_prefix("inode/directory=").filter(|l| l.split(';').any(|d| is_ours(d.trim()))) {
+                let rest: Vec<&str> = list.split(';').map(str::trim).filter(|d| !d.is_empty() && !is_ours(d)).collect();
                 if rest.is_empty() {
                     continue;
                 }
@@ -343,16 +533,54 @@ pub mod default_fm {
         out
     }
 
-    pub fn disable(_classes: &str) -> anyhow::Result<()> {
-        let Some(path) = dirs::config_dir().map(|d| d.join("mimeapps.list")) else { return Ok(()) };
-        let Ok(text) = std::fs::read_to_string(&path) else { return Ok(()) };
-        let new = without_us(&text);
-        if new != text {
-            std::fs::write(&path, new)?;
+    fn disable_in(config: &Path, data: &Path) -> anyhow::Result<()> {
+        let path = config.join("mimeapps.list");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let new = without_us(&text);
+            if new != text {
+                std::fs::write(&path, new)?;
+            }
         }
+        let apps = data.join("applications");
+        let entry = apps.join(DESKTOP_ID);
+        if let Ok(t) = std::fs::read_to_string(&entry)
+            && t.contains(MARKER)
+        {
+            let _ = std::fs::remove_file(&entry);
+        }
+        let legacy = apps.join(LEGACY_DESKTOP_ID);
+        if let Ok(t) = std::fs::read_to_string(&legacy)
+            && t.contains("Name=RustyFiles")
+            && t.contains("StartupWMClass=com.rustyfiles.linux")
+        {
+            let _ = std::fs::remove_file(&legacy);
+        }
+        remove_service_file(data);
         Ok(())
     }
-    pub fn heal(_exe: &str, _classes: &str) -> bool { false }
+
+    pub fn disable(_classes: &str) -> anyhow::Result<()> {
+        let config = config_dir().ok_or_else(|| anyhow::anyhow!("no configuration folder"))?;
+        let data = data_dir().ok_or_else(|| anyhow::anyhow!("no data folder"))?;
+        disable_in(&config, &data)?;
+        crate::filemanager1::set_active(false);
+        Ok(())
+    }
+    pub fn heal(exe: &str, _classes: &str) -> bool {
+        let Some(data) = data_dir() else { return false };
+        if let Some(current) = crate::openwith::default_app("inode/directory")
+            && is_ours(&current)
+        {
+            let Some(config) = config_dir() else { return false };
+            if current != DESKTOP_ID || !entry_exists(&current) {
+                // (not `enable`: the main app activates the D-Bus service itself once its handler is installed)
+                return enable_in(&config, &data, exe).is_ok();
+            }
+            return ensure_service_file(&data, exe);
+        }
+        // Not the default any more: clean up a leftover generated entry or a broken user override left by an older handler.
+        cleanup_service_file(&data)
+    }
     pub fn add_archives(_exe: &str, _classes: &str) -> bool { false }
     pub fn forwarded_recently(_arg: &str) -> bool { false }
     pub fn note_forward(_arg: &str) {}
@@ -360,6 +588,140 @@ pub mod default_fm {
     pub fn take_over_folders(exe: &str, classes: &str) -> anyhow::Result<()> { enable(exe, classes) }
     pub fn is_shell_place(_arg: &str) -> bool { false }
     pub fn open_place_in_explorer(_arg: &str) -> bool { false }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn associating_puts_ours_first_and_keeps_the_previous_handler_after() {
+            let text = "[Added Associations]\ninode/directory=org.gnome.Nautilus.desktop;\n[Default Applications]\ninode/directory=org.gnome.Nautilus.desktop\n";
+            let text = set_association(&set_association(text, DEFAULT_SECTION, DESKTOP_ID), ADDED_SECTION, DESKTOP_ID);
+            assert_eq!(
+                text,
+                "[Added Associations]\ninode/directory=rustyfiles.desktop;org.gnome.Nautilus.desktop;\n[Default Applications]\ninode/directory=rustyfiles.desktop;org.gnome.Nautilus.desktop;\n"
+            );
+            let off = without_us(&text);
+            assert_eq!(
+                off,
+                "[Added Associations]\ninode/directory=org.gnome.Nautilus.desktop;\n[Default Applications]\ninode/directory=org.gnome.Nautilus.desktop;\n"
+            );
+        }
+
+        #[test]
+        fn associating_adds_the_sections_a_missing_file_lacks() {
+            let text = set_association("", DEFAULT_SECTION, DESKTOP_ID);
+            assert_eq!(text, "[Default Applications]\ninode/directory=rustyfiles.desktop;\n");
+            let text = set_association(&text, ADDED_SECTION, DESKTOP_ID);
+            assert!(text.contains("[Default Applications]\ninode/directory=rustyfiles.desktop;"));
+            assert!(text.contains("[Added Associations]\ninode/directory=rustyfiles.desktop;"));
+        }
+
+        #[test]
+        fn turning_off_with_no_previous_handler_lets_the_system_default_take_over() {
+            let text = "[Default Applications]\ninode/directory=rustyfiles.desktop;\ntext/plain=nvim.desktop\n";
+            let off = without_us(text);
+            assert!(!off.contains("inode/directory="), "{off}");
+            assert!(off.contains("text/plain=nvim.desktop"), "{off}");
+        }
+
+        #[test]
+        fn enabling_writes_an_entry_under_the_running_program_and_disabling_removes_only_it() {
+            let root = std::env::temp_dir().join(format!("rf-default-fm-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let (config, data) = (root.join("config"), root.join("data"));
+            std::fs::create_dir_all(&config).unwrap();
+            std::fs::create_dir_all(data.join("applications")).unwrap();
+            let mime = config.join("mimeapps.list");
+            std::fs::write(&mime, "[Default Applications]\ninode/directory=thunar.desktop;\n").unwrap();
+            enable_in(&config, &data, "/home/u/rustyfiles/rustyfiles").unwrap();
+            let entry = std::fs::read_to_string(data.join("applications").join(DESKTOP_ID)).unwrap();
+            assert!(entry.contains("Exec=/home/u/rustyfiles/rustyfiles %U"), "{entry}");
+            assert!(entry.contains("MimeType=inode/directory;") && entry.contains(MARKER));
+            let before = std::fs::read_to_string(&mime).unwrap();
+            assert!(before.contains("inode/directory=rustyfiles.desktop;thunar.desktop;"), "{before}");
+            disable_in(&config, &data).unwrap();
+            let after = std::fs::read_to_string(&mime).unwrap();
+            assert!(after.contains("[Default Applications]\ninode/directory=thunar.desktop;"), "{after}");
+            assert!(after.contains("[Added Associations]"), "{after}");
+            assert!(!data.join("applications").join(DESKTOP_ID).exists());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn an_exec_path_with_spaces_is_quoted() {
+            let text = entry_text("/home/u/My Apps/rusty files.AppImage");
+            assert!(text.contains("Exec=\"/home/u/My Apps/rusty files.AppImage\" %U"), "{text}");
+        }
+
+        #[test]
+        fn enabling_owns_the_file_manager_bus_and_restores_the_previous_service_when_turned_off() {
+            let root = std::env::temp_dir().join(format!("rf-default-fm-service-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let (config, data) = (root.join("config"), root.join("data"));
+            std::fs::create_dir_all(&config).unwrap();
+            let service = data.join("dbus-1/services").join(SERVICE_FILE);
+            let backup = data.join("dbus-1/services").join(format!("{SERVICE_FILE}.rustyfiles-backup"));
+            std::fs::create_dir_all(service.parent().unwrap()).unwrap();
+            let old = "[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=/bin/sh --gapplication-service\n";
+            std::fs::write(&service, old).unwrap();
+
+            enable_in(&config, &data, "/home/u/My Apps/rusty files").unwrap();
+            let text = std::fs::read_to_string(&service).unwrap();
+            assert!(text.contains("Exec=\"/home/u/My Apps/rusty files\" --file-manager-service"), "{text}");
+            assert!(text.contains(SERVICE_MARKER), "{text}");
+            assert_eq!(std::fs::read_to_string(&backup).unwrap(), old);
+
+            disable_in(&config, &data).unwrap();
+            assert_eq!(std::fs::read_to_string(&service).unwrap(), old);
+            assert!(!backup.exists());
+
+            let _ = std::fs::remove_file(&service);
+            enable_in(&config, &data, "/usr/bin/rustyfiles").unwrap();
+            assert!(service.is_file());
+            disable_in(&config, &data).unwrap();
+            assert!(!service.exists(), "a service we created ourselves is removed");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn turning_off_does_not_restore_a_previous_handler_whose_program_is_gone() {
+            let root = std::env::temp_dir().join(format!("rf-default-fm-stale-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let (config, data) = (root.join("config"), root.join("data"));
+            std::fs::create_dir_all(&config).unwrap();
+            let service = data.join("dbus-1/services").join(SERVICE_FILE);
+            let backup = data.join("dbus-1/services").join(format!("{SERVICE_FILE}.rustyfiles-backup"));
+            std::fs::create_dir_all(service.parent().unwrap()).unwrap();
+            std::fs::write(&service, "[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=\"/no/such/file-explorer.AppImage\" --background\n").unwrap();
+
+            enable_in(&config, &data, "/usr/bin/rustyfiles").unwrap();
+            assert!(std::fs::read_to_string(&service).unwrap().contains(SERVICE_MARKER));
+            assert!(!backup.exists(), "a broken handler is not worth backing up");
+            disable_in(&config, &data).unwrap();
+            assert!(!service.exists(), "the system's own service must be used again");
+            assert!(!backup.exists());
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn a_broken_user_service_is_cleaned_up_when_rustyfiles_is_not_the_default() {
+            let root = std::env::temp_dir().join(format!("rf-default-fm-clean-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let data = root.join("data");
+            let service = data.join("dbus-1/services").join(SERVICE_FILE);
+            std::fs::create_dir_all(service.parent().unwrap()).unwrap();
+            std::fs::write(&service, "[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=/no/such/manager --background\n").unwrap();
+            assert!(cleanup_service_file(&data));
+            assert!(!service.exists());
+
+            std::fs::write(&service, "[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=/bin/sh --background\n").unwrap();
+            assert!(!cleanup_service_file(&data));
+            assert!(service.is_file(), "a working handler is left alone");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
 }
 
 pub mod desktop {

@@ -375,6 +375,14 @@ fn show_tab_drag_popup(
     dark: bool,
     cx: &mut App,
 ) {
+    if cfg!(target_os = "linux") {
+        // Linux has no Win32 click-through popup window for the tab. GPUI renders the drag pill as the active drag preview
+        // inside the source window (`impl Render for TabDrag`), so no extra app window (or dock dot) is created. Redraw so
+        // the source tab can show its dragging state.
+        let _ = (drag, cursor_offset, owner_hwnd, owner_handle, display_id, dark);
+        cx.refresh_windows();
+        return;
+    }
     let TabDrag { title, location: loc, icon, windows_home, pinned, pill, .. } = drag;
     let perf_mode = cx.global::<crate::settings::Settings>().dock_performance;
     if cx.try_global::<TabDragPopupHost>().is_none() {
@@ -652,6 +660,44 @@ fn tab_release_goes_elsewhere(snapped: bool, on_top: isize, own: isize, others: 
     snapped || (on_top != 0 && on_top != own && others.contains(&on_top))
 }
 
+#[cfg(target_os = "linux")]
+impl Render for TabDrag {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // GPUI paints the active drag preview inside the source window, already offset by the grab point. On Linux that is
+        // the pill itself (no separate popup window): it looks like the dragged tab and settles in with a short lift.
+        let p = Palette::for_window(window);
+        let leading: AnyElement = if self.windows_home {
+            crate::icons::windows_home_icon(icon::SM)
+        } else {
+            Icon::new(self.icon).size(icon::SM).text_color(p.accent).into_any_element()
+        };
+        h_flex()
+            .w(self.pill.width)
+            .h(self.pill.height)
+            .px_3()
+            .gap_2()
+            .items_center()
+            .when(self.pinned, |d| d.px(px(0.)).justify_center())
+            .rounded(theme::RADIUS)
+            .bg(p.tab_active)
+            .border_1()
+            .border_color(p.accent)
+            .shadow_md()
+            .text_sm()
+            .text_color(p.text)
+            .child(leading)
+            .when(!self.pinned, |d| {
+                d.child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(self.title.clone()))
+            })
+            .with_animation(
+                "linux-tab-drag-pill",
+                Animation::new(std::time::Duration::from_millis(140)).with_easing(ease_out_quint()),
+                |el, t| el.opacity(0.35 + 0.65 * t).relative().top(px(4. * (1. - t))),
+            )
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 impl Render for TabDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The pill is rendered in its own click-through popup window so it is never clipped at the top tab bar and can float outside the window.
@@ -5982,6 +6028,7 @@ impl Workspace {
             };
             let accent = p.accent;
             let drop_bg = p.selection;
+            let dragging_source = cfg!(target_os = "linux") && TAB_DRAGGED.load(std::sync::atomic::Ordering::Relaxed) == i as isize;
             // Over glass the selected tab is a lens the engine draws behind the scene (the tab's rectangle made taller downwards by its
             // corner, cut flat by the strip) instead of the Fluent fill. A stable key per tab, so another selection slides the lens.
             let tab_lens = (active && self.tab_lens && !tab_claimed).then(|| crate::glass::key_of(&tab.left.entity_id().as_u64()));
@@ -6010,6 +6057,7 @@ impl Workspace {
                     // looked cut off. Over glass the selected tab is the engine's lens, whose shape is drawn standing on the strip.
                     .when(self.tab_lens, |d| d.rounded_t(theme::RADIUS))
                     .when(!self.tab_lens, |d| d.rounded(theme::RADIUS).mb(px(2.)))
+                    .when(dragging_source, |d| d.opacity(0.45))
                     .text_sm()
                     // while the tab moves (tabs open or close beside it, the window is resized) the scene paints the fill itself: the
                     // engine's lens would trail the tab (see glass::LensPhase)
@@ -6158,6 +6206,8 @@ impl Workspace {
                     }))
                     .on_drag(drag, |d: &TabDrag, cursor_offset, window, cx| {
                         TAB_DRAGGED.store(d.ix as isize, std::sync::atomic::Ordering::Relaxed);
+                        #[cfg(target_os = "linux")]
+                        cx.set_active_drag_cursor_style(CursorStyle::ClosedHand, window);
                         let dark = Palette::for_window(window).dark;
                         let owner_hwnd = crate::look::window::hwnd_of(window);
                         let owner_handle = window.window_handle();
@@ -6606,6 +6656,7 @@ impl Workspace {
         };
         let accent = p.accent;
         let drop_bg = p.selection;
+        let dragging_source = cfg!(target_os = "linux") && TAB_DRAGGED.load(std::sync::atomic::Ordering::Relaxed) == i as isize;
         h_flex()
             .id(("vtab", i))
             .role(Role::Tab)
@@ -6622,6 +6673,7 @@ impl Workspace {
             .when(!collapsed, |d| d.px_2().gap_2())
             .when(active, |d| d.bg(p.tab_active))
             .when(!active, |d| d.text_color(p.text_secondary).hover(|s| s.bg(p.hover)))
+            .when(dragging_source, |d| d.opacity(0.45))
             .child(match shell_tab_icon {
                 // an animated pack icon plays only with an element id (scoped to this tab's id)
                 Some(image) if image.frame_count() > 1 => img(image).size(icon::SM).flex_shrink_0().id("anim-icon").into_any_element(),
@@ -6739,6 +6791,8 @@ impl Workspace {
             // tabs do: without it nothing at all followed the pointer while a tab of the column was dragged.
             .on_drag(drag, |d: &TabDrag, cursor_offset, window, cx| {
                 TAB_DRAGGED.store(d.ix as isize, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(target_os = "linux")]
+                cx.set_active_drag_cursor_style(CursorStyle::ClosedHand, window);
                 let dark = Palette::for_window(window).dark;
                 let owner_hwnd = crate::look::window::hwnd_of(window);
                 let owner_handle = window.window_handle();
@@ -7537,6 +7591,7 @@ impl Workspace {
     /// rustyfiles window under the pointer (it becomes that window's last tab, and a window left with no tab closes), or, over anything
     /// else, into a new window where it was let go of (issue 305: "dragging a tab into another existing window does not snap"). Over the
     /// window, a release where another rustyfiles window lies on top of it, or while the tab shows snapped into one, counts as outside.
+    #[allow(unreachable_code)]
     fn tab_released_outside(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let (popup_hwnd, snapped) = take_tab_drag_state(cx);
         let ix = TAB_DRAGGED.swap(-1, std::sync::atomic::Ordering::Relaxed);
@@ -7586,6 +7641,57 @@ impl Workspace {
             cx.stop_propagation();
         }
         cx.stop_active_drag(window);
+        #[cfg(target_os = "linux")]
+        {
+            // Wayland has no cursor/HWND lookup here, and the OS popup is drawn by GPUI inside the source window. Find the
+            // target RustyFiles window from the window bounds (logical screen coordinates) at the release point; otherwise
+            // detach the tab into a new window near where it was dropped.
+            let release_screen = window.bounds().origin + ev.position;
+            let me = cx.entity();
+            let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+            let mut target: Option<(AnyWindowHandle, Entity<Workspace>)> = None;
+            for (handle, ws) in list.into_iter().rev() {
+                let Some(up) = ws.upgrade().filter(|w| *w != me && w.read(cx).picker.is_none()) else { continue };
+                let hit = handle.update(cx, |_, w, _| w.bounds().contains(&release_screen)).unwrap_or(false);
+                if hit {
+                    target = Some((handle, up));
+                    break;
+                }
+            }
+            let Some(loc) = self.tabs.get(ix).map(|t| t.left.read(cx).location().clone()) else { return };
+            if let Some((handle, ws)) = target {
+                if self.tabs.len() <= 1 {
+                    Self::hide_window(window);
+                    self.save_session(window, cx);
+                    Self::release_preview_host(window);
+                    window.remove_window();
+                } else {
+                    self.release_tab(ix, window, cx);
+                }
+                let _ = handle.update(cx, |_, w, cx| {
+                    ws.update(cx, |t, cx| t.open_tab(loc, w, cx));
+                    w.activate_window();
+                });
+            } else if self.tabs.len() >= 2 {
+                self.release_tab(ix, window, cx);
+                let mut b = window.bounds();
+                let mut x = f32::from(release_screen.x) - 80.;
+                let mut y = f32::from(release_screen.y) - 14.;
+                if let Some(area) = cx.displays().into_iter().find(|d| d.bounds().contains(&release_screen)).map(|d| d.bounds()) {
+                    let min_x = f32::from(area.origin.x);
+                    let min_y = f32::from(area.origin.y);
+                    let max_x = (min_x + f32::from(area.size.width) - f32::from(b.size.width)).max(min_x);
+                    let max_y = (min_y + f32::from(area.size.height) - f32::from(b.size.height)).max(min_y);
+                    x = x.clamp(min_x, max_x);
+                    y = y.clamp(min_y, max_y);
+                }
+                b.origin = point(px(x), px(y));
+                cx.defer(move |cx| {
+                    crate::open_main_window_in_front_at(Some(loc), Some(WindowBounds::Windowed(b)), cx);
+                });
+            }
+            return;
+        }
         // If the tab already snapped live into another window's tab bar, keep it there and just remove it from this window.
         if let Some(snap) = snapped {
             if let Some(hwnd) = popup_hwnd {

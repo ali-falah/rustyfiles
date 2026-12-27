@@ -2313,6 +2313,9 @@ pub const EN: &[(&str, &str)] = &[
     ("The outer corners of the Start button's logo are clearly rounded.", "The outer corners of the Start button's logo are clearly rounded."),
     ("Prize takılı", "Plugged in"),
     // (written in English in both places, the Turkish is the maintainer's to give)
+    ("Masaüstü ile bütünleşme", "Desktop integration"),
+    ("Varsayılan dosya yöneticisi", "Default file manager"),
+    ("Klasörler masaüstünde ve diğer programlarda rustyfiles ile açılır. Yalnızca bu kullanıcı için; istediğiniz an geri alınır.", "Folders opened from the desktop and other apps open in rustyfiles. Applies to this user only and can be reverted at any time."),
     ("Battery as a filled block", "Battery as a filled block"),
     ("The battery button is a rounded block filled as far as the level, with the number in it and a bolt while charging, an exclamation mark when it is nearly empty, a leaf with battery saver. Only on computers with a battery.", "The battery button is a rounded block filled as far as the level, with the number in it and a bolt while charging, an exclamation mark when it is nearly empty, a leaf with battery saver. Only on computers with a battery."),
     ("Pil", "Battery"),

@@ -19,6 +19,7 @@ pub mod gvfs;
 pub mod sftp;
 #[path = "../../rf-win/src/tr.rs"]
 pub mod tr;
+pub mod filemanager1;
 pub mod openwith;
 pub mod platform;
 pub mod recent;
@@ -123,7 +124,7 @@ mod tests {
         let other = "[Default Applications]\ninode/directory=thunar.desktop\n";
         assert_eq!(default_fm::without_us(other), other);
         let entry = default_fm::entry_text("/usr/bin/rustyfiles");
-        assert!(entry.contains("MimeType=inode/directory;") && entry.contains("Exec=\"/usr/bin/rustyfiles\" %U"));
+        assert!(entry.contains("MimeType=inode/directory;") && entry.contains("Exec=/usr/bin/rustyfiles %U"));
     }
 
     #[test]

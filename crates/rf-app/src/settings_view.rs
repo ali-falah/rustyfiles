@@ -458,8 +458,14 @@ fn matching_any(all: Vec<Found>, words: &[String]) -> Vec<Found> {
             // (the English name too, in any other language: issue 381, a setting known from an English issue or changelog)
             let desc = f.desc.as_deref().unwrap_or("");
             let info = nav::info(f.sub);
-            let page = [info.name, info.shown_name(), crate::i18n::t(info.shown_name()), info.blurb, crate::i18n::t(info.blurb)];
-            let english = [crate::i18n::english_of(&f.title), crate::i18n::english_of(desc), crate::i18n::english_of(info.name), crate::i18n::english_of(info.shown_name()), crate::i18n::english_of(info.blurb)];
+            let page = [info.name, info.shown_name(), crate::i18n::t(info.shown_name()), info.shown_blurb(), crate::i18n::t(info.shown_blurb())];
+            let english = [
+                crate::i18n::english_of(&f.title),
+                crate::i18n::english_of(desc),
+                crate::i18n::english_of(info.name),
+                crate::i18n::english_of(info.shown_name()),
+                crate::i18n::english_of(info.shown_blurb()),
+            ];
             let text = rf_core::entry::fold_case(&format!("{} {} {} {} {}", f.title, desc, page.join(" "), english.iter().flatten().copied().collect::<Vec<_>>().join(" "), search_words(&f.title)));
             !words.is_empty() && words.iter().all(|w| text.contains(w.as_str()))
         })
@@ -1786,7 +1792,7 @@ fn sub_card(p: &Palette, i: usize, info: &'static nav::SubInfo) -> AnyElement {
             p,
             info.icon,
             title.into(),
-            Some(crate::i18n::t(info.blurb).into()),
+            Some(crate::i18n::t(info.shown_blurb()).into()),
             Some(Icon::new(L::ChevronRight).size(icon::SM).text_color(p.text_secondary).into_any_element()),
         ))
         .into_any_element()
@@ -6860,13 +6866,15 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("geçiş")
     );
     let dfm_on = crate::DEFAULT_FM.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_os = "linux"))]
     let dialogs_on = crate::FILE_DIALOGS.load(std::sync::atomic::Ordering::Relaxed);
     // (only looks: the copy is made when the switch is turned on)
+    #[cfg(not(target_os = "linux"))]
     let has_dll = std::env::current_exe().is_ok_and(|e| e.with_file_name(rf_win::dialog_reg::DLL_NAME).exists());
     // while rustyfiles is the default file manager: archives can be given to it too (only the
     // user can pick the default app, in Windows' own page)
     note_as(Sub::FilesArchives);
-    let archives = dfm_on.then(|| {
+    let archives = (cfg!(not(target_os = "linux")) && dfm_on).then(|| {
         card(
             p,
             L::FileArchive,
@@ -7091,14 +7099,40 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             .into_any_element(),
     ]);
     part_at(out.len(), Sub::Integration);
-    out.extend(vec![
-        card(
-            p,
-            L::AppWindow,
-            t!("Varsayılan dosya yöneticisi olarak ayarla"),
-            Some(t!("Klasörler, Win+E ve Dosya Gezgini'nin kendisi (aramadan ya da kısayolundan açılsa da) rustyfiles ile açılır. Yalnızca bu kullanıcı için; istediğiniz an geri alınır.")),
-            switch("dfm", p, dfm_on, move |window, _| {
-                let exe = std::env::current_exe().map(|e| rf_win::package::launch_path(&e).display().to_string()).unwrap_or_default();
+    let dfm_desc = if cfg!(target_os = "linux") {
+        t!("Klasörler masaüstünde ve diğer programlarda rustyfiles ile açılır. Yalnızca bu kullanıcı için; istediğiniz an geri alınır.")
+    } else {
+        t!("Klasörler, Win+E ve Dosya Gezgini'nin kendisi (aramadan ya da kısayolundan açılsa da) rustyfiles ile açılır. Yalnızca bu kullanıcı için; istediğiniz an geri alınır.")
+    };
+    out.push(card(
+        p,
+        L::AppWindow,
+        t!("Varsayılan dosya yöneticisi olarak ayarla"),
+        Some(dfm_desc),
+        switch("dfm", p, dfm_on, move |window, cx| {
+            let exe = std::env::current_exe().map(|e| rf_win::package::launch_path(&e).display().to_string()).unwrap_or_default();
+            #[cfg(target_os = "linux")]
+            {
+                let _ = window;
+                cx.spawn(async move |cx| {
+                    let state = cx.background_executor().spawn(async move {
+                        let classes = rf_win::default_fm::CLASSES;
+                        let r = if dfm_on { rf_win::default_fm::disable(classes) } else { rf_win::default_fm::enable(&exe, classes) };
+                        if let Err(e) = r {
+                            log::warn!("default file manager: {e:#}");
+                        }
+                        rf_win::default_fm::is_enabled(classes)
+                    }).await;
+                    cx.update(|cx| {
+                        // (after the change, not before it: a refresh right after the click still read the old switch state)
+                        crate::DEFAULT_FM.store(state, std::sync::atomic::Ordering::Relaxed);
+                        cx.refresh_windows();
+                    });
+                })
+                .detach();
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
                 std::thread::spawn(move || {
                     let classes = rf_win::default_fm::CLASSES;
                     let r = if dfm_on { rf_win::default_fm::disable(classes) } else { rf_win::default_fm::enable(&exe, classes) };
@@ -7108,21 +7142,25 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     crate::DEFAULT_FM.store(rf_win::default_fm::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
                 });
                 window.refresh();
-            }),
-        ),
-        card(
+            }
+        }),
+    ));
+    if cfg!(not(target_os = "linux")) {
+        out.push(card(
             p,
             L::ExternalLink,
             t!("Explorer'da açılan klasör pencereleri"),
             Some(t!("Diskteki bir klasörü gösteren yeni bir Explorer penceresi, onu kim açmış olursa olsun (bir program ya da siz) kapanır ve aynı yer rustyfiles'ta açılır. Bu Bilgisayar ve Denetim Masası gibi disk dışı yerler Explorer'da kalır. rustyfiles çalışırken geçerlidir.")),
             sw("catch-explorer", p, s.catch_explorer_windows, |s, v| s.catch_explorer_windows = v),
-        ),
-    ]);
+        ));
+    }
     // The one switch for the jobs that need administrator rights (off by default; crate::admin_helper): Windows asks once when it is
     // turned on, and again when it is turned off (the helper and its task are removed then). Shown once a feature uses it
     // (`admin_helper::OFFERED`), or in a debug build, or when it is on already.
     part_at(out.len(), Sub::Admin);
-    if crate::admin_helper::OFFERED || cfg!(debug_assertions) || crate::admin_helper::ON.load(std::sync::atomic::Ordering::Relaxed) {
+    if cfg!(not(target_os = "linux"))
+        && (crate::admin_helper::OFFERED || cfg!(debug_assertions) || crate::admin_helper::ON.load(std::sync::atomic::Ordering::Relaxed))
+    {
         let on = crate::admin_helper::ON.load(std::sync::atomic::Ordering::Relaxed);
         let busy = crate::admin_helper::busy();
         let mut row = div().child(card(
@@ -7197,138 +7235,141 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     part_at(out.len(), Sub::FilesArchives);
     out.extend(archives);
     part_at(out.len(), Sub::Integration);
-    // other apps' Open / Save / folder dialogs show rustyfiles (needs rustyfiles_dialog.dll)
+    // other apps' Open / Save / folder dialogs show rustyfiles (needs rustyfiles_dialog.dll): Windows only
     // (issue 4165: Smart App Control blocks the unsigned dialog DLL inside browsers, so the card says so while it is on)
-    let dialogs_desc: String = {
-        let base = if has_dll {
-            t!("Uygulamaların dosya açma, kaydetme ve klasör seçme pencereleri rustyfiles ile açılır. Pencereye kendi seçeneklerini ekleyen uygulamalarda Windows'un penceresi açılır. Açık uygulamalarda, yeniden başlatınca geçerli olur.")
-        } else {
-            t!("rustyfiles_dialog.dll bulunamadı: rustyfiles'ı kurulum betiğiyle kurun.")
+    #[cfg(not(target_os = "linux"))]
+    {
+        let dialogs_desc: String = {
+            let base = if has_dll {
+                t!("Uygulamaların dosya açma, kaydetme ve klasör seçme pencereleri rustyfiles ile açılır. Pencereye kendi seçeneklerini ekleyen uygulamalarda Windows'un penceresi açılır. Açık uygulamalarda, yeniden başlatınca geçerli olur.")
+            } else {
+                t!("rustyfiles_dialog.dll bulunamadı: rustyfiles'ı kurulum betiğiyle kurun.")
+            };
+            if rf_win::smart_app_control::is_on() { format!("{base} {}", t!("Akıllı Uygulama Denetimi açık: rustyfiles imzalanana kadar tarayıcılarda indirmeler engellenebilir.")) } else { base.to_string() }
         };
-        if rf_win::smart_app_control::is_on() { format!("{base} {}", t!("Akıllı Uygulama Denetimi açık: rustyfiles imzalanana kadar tarayıcılarda indirmeler engellenebilir.")) } else { base.to_string() }
-    };
-    out.push(card(
-        p,
-        L::FolderOpen,
-        t!("Aç / Kaydet pencerelerinde rustyfiles"),
-        Some(dialogs_desc.as_str()),
-        switch("dlg", p, dialogs_on, move |window, _| {
-            if !has_dll && !dialogs_on {
-                return;
-            }
-            std::thread::spawn(move || {
-                let classes = rf_win::dialog_reg::CLASSES;
-                let r = crate::set_file_dialogs(!dialogs_on);
-                if let Err(e) = r {
-                    log::warn!("file dialogs: {e:#}");
-                }
-                crate::FILE_DIALOGS.store(rf_win::dialog_reg::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
-            });
-            window.refresh();
-        }),
-    ));
-    out.push(card(
-        p,
-        L::Sparkles,
-        t!("Aç / Kaydet penceresinde de HyperGlass"),
-        Some(t!("Kapalıyken pencere mattır: arkasındaki program görünmez, yazılar okunaklı kalır. Açıkken ana pencerenin malzemesi kullanılır.")),
-        sw("picker-glass", p, s.picker_see_through, |s, v| s.picker_see_through = v),
-    ));
-    // (issue 473: a dialog kept its sidebar open only after its edge had been dragged wide, which nobody would guess)
-    out.push(card(
-        p,
-        L::PanelLeft,
-        t!("Aç / Kaydet penceresinde kenar çubuğu açık"),
-        Some(t!("Kapalıyken kenar çubuğu bir simge şerididir, üstüne gelince açılır. Pencerede kenarını sürükleyerek de değişir.")),
-        sw("picker-sidebar", p, !s.picker_sidebar_rail, |s, v| s.picker_sidebar_rail = !v),
-    ));
-    // issue 1022: the dialog used to open on the primary monitor even when the app was on a secondary one
-    out.push(card(
-        p,
-        L::Monitor,
-        t!("Aç / Kaydet penceresinin konumu"),
-        Some(t!("Diğer programların Aç / Kaydet penceresi programın olduğu ekranda açılır; konumu buradan seçilir.")),
-        dropdown(
-            "dialog-placement",
-            p,
-            s.dialog_placement,
-            vec![
-                (DialogPlacement::Center, t!("Ekranın ortası").into()),
-                (DialogPlacement::TopLeft, t!("Sol üst köşe").into()),
-            ],
-            |s, v| s.dialog_placement = v,
-        ),
-    ));
-    // the folders some apps' Open / Save windows always start in (set with the pin button of the dialog)
-    for (i, (app, dir)) in s.dialog_folders.iter().enumerate() {
-        let key = app.clone();
         out.push(card(
             p,
-            L::Pin,
-            app.trim_end_matches(".exe"),
-            Some(&format!("{} {dir}", t!("Aç / Kaydet penceresi hep bu klasörde açılır:"))),
-            button(("dlg-folder", i), p, t!("Kaldır"), move |_, cx| {
-                let key = key.clone();
-                crate::settings::update(cx, move |s| {
-                    s.dialog_folders.remove(&key);
+            L::FolderOpen,
+            t!("Aç / Kaydet pencerelerinde rustyfiles"),
+            Some(dialogs_desc.as_str()),
+            switch("dlg", p, dialogs_on, move |window, _| {
+                if !has_dll && !dialogs_on {
+                    return;
+                }
+                std::thread::spawn(move || {
+                    let classes = rf_win::dialog_reg::CLASSES;
+                    let r = crate::set_file_dialogs(!dialogs_on);
+                    if let Err(e) = r {
+                        log::warn!("file dialogs: {e:#}");
+                    }
+                    crate::FILE_DIALOGS.store(rf_win::dialog_reg::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
                 });
+                window.refresh();
             }),
         ));
-    }
-    // the apps whose Open / Save windows stay Windows' own (added with the dialog's own button, issue 371), in a card of their own
-    // that opens: one card per program made the page long (the reporter: "a sub-section ... to keep the menu clean"). A program can
-    // be added here too: one whose dialog fails to come up can't be added from the dialog (issue 371: FreeCAD).
-    {
-        let apps = s.dialog_windows_apps.clone();
-        let pp = *p;
-        let add = button("dlg-windows-add", p, t!("Program ekle…"), |_, cx| {
-            // (on the shell thread, never inside the click: see the index's "Klasör ekle…")
-            let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
-            let title = t!("Windows'un Aç / Kaydet penceresini alacak program").to_string();
-            let label = t!("Programlar").to_string();
-            rf_win::sta::run(move |owner| {
-                let _ = tx.send(rf_win::dialogs::pick(owner, &title, rf_win::dialogs::Pick::File { filters: &[(&label, "*.exe")] }));
-            });
-            cx.spawn(async move |cx| {
-                let Ok(Some(exe)) = rx.await else { return };
-                let Some(key) = exe.file_name().map(|n| n.to_string_lossy().trim().to_lowercase()).filter(|k| !k.is_empty()) else { return };
-                cx.update(|cx| {
-                    settings::update(cx, move |s| {
-                        if !s.dialog_windows_apps.contains(&key) {
-                            s.dialog_windows_apps.push(key);
-                            s.dialog_windows_apps.sort();
-                        }
-                    })
-                });
-            })
-            .detach();
-        });
-        out.push(expander(
-            "dlg-windows-apps",
+        out.push(card(
             p,
-            L::AppWindow,
-            t!("Windows'un Aç / Kaydet penceresini alan programlar"),
-            None,
-            Some(add),
-            move || {
-                apps.iter()
-                    .enumerate()
-                    .map(|(i, app)| {
-                        let key = app.clone();
-                        sub(
-                            &pp,
-                            app.trim_end_matches(".exe"),
-                            Some(t!("Bu programda Windows'un Aç / Kaydet penceresi açılır.")),
-                            button(("dlg-windows", i), &pp, t!("Kaldır"), move |_, cx| {
-                                let key = key.clone();
-                                crate::settings::update(cx, move |s| s.dialog_windows_apps.retain(|a| *a != key));
-                            }),
-                        )
-                    })
-                    .collect()
-            },
-            cx,
+            L::Sparkles,
+            t!("Aç / Kaydet penceresinde de HyperGlass"),
+            Some(t!("Kapalıyken pencere mattır: arkasındaki program görünmez, yazılar okunaklı kalır. Açıkken ana pencerenin malzemesi kullanılır.")),
+            sw("picker-glass", p, s.picker_see_through, |s, v| s.picker_see_through = v),
         ));
+        // (issue 473: a dialog kept its sidebar open only after its edge had been dragged wide, which nobody would guess)
+        out.push(card(
+            p,
+            L::PanelLeft,
+            t!("Aç / Kaydet penceresinde kenar çubuğu açık"),
+            Some(t!("Kapalıyken kenar çubuğu bir simge şerididir, üstüne gelince açılır. Pencerede kenarını sürükleyerek de değişir.")),
+            sw("picker-sidebar", p, !s.picker_sidebar_rail, |s, v| s.picker_sidebar_rail = !v),
+        ));
+        // issue 1022: the dialog used to open on the primary monitor even when the app was on a secondary one
+        out.push(card(
+            p,
+            L::Monitor,
+            t!("Aç / Kaydet penceresinin konumu"),
+            Some(t!("Diğer programların Aç / Kaydet penceresi programın olduğu ekranda açılır; konumu buradan seçilir.")),
+            dropdown(
+                "dialog-placement",
+                p,
+                s.dialog_placement,
+                vec![
+                    (DialogPlacement::Center, t!("Ekranın ortası").into()),
+                    (DialogPlacement::TopLeft, t!("Sol üst köşe").into()),
+                ],
+                |s, v| s.dialog_placement = v,
+            ),
+        ));
+        // the folders some apps' Open / Save windows always start in (set with the pin button of the dialog)
+        for (i, (app, dir)) in s.dialog_folders.iter().enumerate() {
+            let key = app.clone();
+            out.push(card(
+                p,
+                L::Pin,
+                app.trim_end_matches(".exe"),
+                Some(&format!("{} {dir}", t!("Aç / Kaydet penceresi hep bu klasörde açılır:"))),
+                button(("dlg-folder", i), p, t!("Kaldır"), move |_, cx| {
+                    let key = key.clone();
+                    crate::settings::update(cx, move |s| {
+                        s.dialog_folders.remove(&key);
+                    });
+                }),
+            ));
+        }
+        // the apps whose Open / Save windows stay Windows' own (added with the dialog's own button, issue 371), in a card of their own
+        // that opens: one card per program made the page long (the reporter: "a sub-section ... to keep the menu clean"). A program can
+        // be added here too: one whose dialog fails to come up can't be added from the dialog (issue 371: FreeCAD).
+        {
+            let apps = s.dialog_windows_apps.clone();
+            let pp = *p;
+            let add = button("dlg-windows-add", p, t!("Program ekle…"), |_, cx| {
+                // (on the shell thread, never inside the click: see the index's "Klasör ekle…")
+                let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
+                let title = t!("Windows'un Aç / Kaydet penceresini alacak program").to_string();
+                let label = t!("Programlar").to_string();
+                rf_win::sta::run(move |owner| {
+                    let _ = tx.send(rf_win::dialogs::pick(owner, &title, rf_win::dialogs::Pick::File { filters: &[(&label, "*.exe")] }));
+                });
+                cx.spawn(async move |cx| {
+                    let Ok(Some(exe)) = rx.await else { return };
+                    let Some(key) = exe.file_name().map(|n| n.to_string_lossy().trim().to_lowercase()).filter(|k| !k.is_empty()) else { return };
+                    cx.update(|cx| {
+                        settings::update(cx, move |s| {
+                            if !s.dialog_windows_apps.contains(&key) {
+                                s.dialog_windows_apps.push(key);
+                                s.dialog_windows_apps.sort();
+                            }
+                        })
+                    });
+                })
+                .detach();
+            });
+            out.push(expander(
+                "dlg-windows-apps",
+                p,
+                L::AppWindow,
+                t!("Windows'un Aç / Kaydet penceresini alan programlar"),
+                None,
+                Some(add),
+                move || {
+                    apps.iter()
+                        .enumerate()
+                        .map(|(i, app)| {
+                            let key = app.clone();
+                            sub(
+                                &pp,
+                                app.trim_end_matches(".exe"),
+                                Some(t!("Bu programda Windows'un Aç / Kaydet penceresi açılır.")),
+                                button(("dlg-windows", i), &pp, t!("Kaldır"), move |_, cx| {
+                                    let key = key.clone();
+                                    crate::settings::update(cx, move |s| s.dialog_windows_apps.retain(|a| *a != key));
+                                }),
+                            )
+                        })
+                        .collect()
+                },
+                cx,
+            ));
+        }
     }
     part_at(out.len(), Sub::ContextMenu);
     out.extend([

@@ -111,11 +111,22 @@ impl SubInfo {
     /// The page's name as shown: the Dock's island pages are "top" and "bottom" with the Dock on the right edge of the screen
     /// (discussion 1594: "Dock: left island" named the island at the top). Turkish source text, translated where it is drawn.
     pub fn shown_name(&self) -> &'static str {
+        if cfg!(target_os = "linux") && self.sub == Sub::Integration {
+            return "Masaüstü ile bütünleşme";
+        }
         match (self.sub, crate::settings::dock_on_right()) {
             (Sub::DockLeft, true) => "Dock: üst ada",
             (Sub::DockRight, true) => "Dock: alt ada",
             _ => self.name,
         }
+    }
+
+    /// The one line on what is in the sub-page: Linux has the folder handler, not Windows' shell and Open/Save hooks.
+    pub fn shown_blurb(&self) -> &'static str {
+        if cfg!(target_os = "linux") && self.sub == Sub::Integration {
+            return "Varsayılan dosya yöneticisi";
+        }
+        self.blurb
     }
 }
 
