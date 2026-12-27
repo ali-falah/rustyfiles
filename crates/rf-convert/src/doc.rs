@@ -300,6 +300,17 @@ mod tests {
     }
 
     #[test]
+    fn a_numbered_odt_list_goes_on_after_a_paragraph() {
+        use std::io::Write as _;
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        z.start_file("content.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(b"<o:c xmlns:o=\"o\" xmlns:t=\"t\" xmlns:s=\"s\"><t:list-style s:name=\"L\"><t:list-level-style-number t:level=\"1\"/></t:list-style><t:list-style s:name=\"M\"><t:list-level-style-number t:level=\"1\" t:start-value=\"5\"/></t:list-style><o:text><t:list t:style-name=\"L\"><t:list-item><t:p>a</t:p></t:list-item><t:list-item><t:p>b</t:p></t:list-item></t:list><t:p>note</t:p><t:list t:style-name=\"L\" t:continue-numbering=\"true\"><t:list-item><t:p>c</t:p></t:list-item></t:list><t:p>new</t:p><t:list t:style-name=\"L\"><t:list-item><t:p>d</t:p></t:list-item></t:list><t:list t:style-name=\"M\"><t:list-item><t:p>e</t:p></t:list-item></t:list><t:list t:style-name=\"L\"><t:list-item t:start-value=\"9\"><t:p>f</t:p></t:list-item></t:list></o:text></o:c>").unwrap();
+        let d = crate::doc_read::odt(&z.finish().unwrap().into_inner()).unwrap();
+        let starts: Vec<u32> = d.blocks.iter().filter_map(|b| if let Block::List { start, .. } = b { Some(*start) } else { None }).collect();
+        assert_eq!(starts, [1, 3, 1, 5, 9]);
+    }
+
+    #[test]
     fn targets_follow_the_source_and_a_mixed_selection_gets_what_all_share() {
         assert_eq!(document_targets(["md"]), [DocFormat::Pdf, DocFormat::Docx]);
         assert_eq!(document_targets(["docx"]), [DocFormat::Pdf, DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
@@ -326,10 +337,34 @@ mod tests {
     }
 
     #[test]
+    fn the_cells_after_a_merged_one_stay_in_their_column_in_an_odt_file() {
+        use std::io::Write as _;
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        z.start_file("content.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(b"<o:c xmlns:o=\"o\" xmlns:t=\"t\" xmlns:b=\"b\"><o:text><b:table><b:table-column/><b:table-row><b:table-cell b:number-columns-spanned=\"2\"><t:p>wide</t:p></b:table-cell><b:covered-table-cell/><b:table-cell><t:p>c</t:p></b:table-cell></b:table-row></b:table></o:text></o:c>").unwrap();
+        let d = crate::doc_read::odt(&z.finish().unwrap().into_inner()).unwrap();
+        let Block::Table { rows, .. } = &d.blocks[0] else { panic!("{:?}", d.blocks) };
+        let text: Vec<String> = rows[0].iter().map(|c| spans_text(c)).collect();
+        assert_eq!(text, ["wide", "", "c"]);
+    }
+
+    #[test]
     fn natural_order_puts_2_before_10() {
         let mut v = vec!["img10.png", "Img2.png", "img1.png", "img02b.png"];
         v.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(v, ["img1.png", "Img2.png", "img02b.png", "img10.png"]);
+    }
+
+    #[test]
+    fn a_picture_in_a_heading_of_an_odt_file_is_kept() {
+        use std::io::Write as _;
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        z.start_file("p.png", zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(&png(9, 5)).unwrap();
+        z.start_file("content.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(b"<o:c xmlns:o=\"o\" xmlns:t=\"t\" xmlns:d=\"d\" xmlns:x=\"x\"><o:text><t:h t:outline-level=\"1\"><d:frame><d:image x:href=\"p.png\"/></d:frame>Name</t:h></o:text></o:c>").unwrap();
+        let d = crate::doc_read::odt(&z.finish().unwrap().into_inner()).unwrap();
+        assert!(matches!(&d.blocks[..], [Block::Image(i), Block::Heading(1, s)] if i.width == 9 && spans_text(s) == "Name"), "{:?}", d.blocks);
     }
 
     #[test]
@@ -524,7 +559,7 @@ text ![a picture](pic.png) and ![web](https://example.com/x.png)
             };
             put("META-INF/container.xml", b"<container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OPS/book.opf\"/></rootfiles></container>");
             put("OPS/book.opf", b"<package xmlns=\"http://www.idpf.org/2007/opf\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>Book</dc:title></metadata><manifest><item id=\"b\" href=\"b.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"a\" href=\"a.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"a\"/><itemref idref=\"b\"/></spine></package>");
-            put("OPS/a.xhtml", b"<html><body><h1>One</h1><p>first <img src=\"img/p%201.png\" alt=\"pic\"/></p></body></html>");
+            put("OPS/a.xhtml", b"<html><body><h1>One</h1><p>first <img src=\"img/p%201.png\" alt=\"pic\"/></p><p><a href=\"b.xhtml#x\">next</a> <a href=\"https://a.com\">web</a></p></body></html>");
             put("OPS/b.xhtml", b"<html><body><p>second</p></body></html>");
             put("OPS/img/p 1.png", &png(8, 4));
             if let Some(e) = encryption {
@@ -537,6 +572,9 @@ text ![a picture](pic.png) and ![web](https://example.com/x.png)
         assert!(matches!(&d.blocks[0], Block::Heading(1, s) if spans_text(s) == "One"));
         assert!(matches!(&d.blocks[2], Block::Image(i) if i.width == 8));
         assert!(matches!(d.blocks.last(), Some(Block::Para(s)) if spans_text(s) == "second"));
+        let Block::Para(p) = &d.blocks[3] else { panic!("{:?}", d.blocks) };
+        let links: Vec<_> = p.iter().filter_map(|s| s.link.as_deref()).collect();
+        assert_eq!((spans_text(p).as_str(), &links[..]), ("next web", &["https://a.com"][..]), "a link to another chapter leads nowhere in the new file");
         let fonts_only = "<encryption xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><EncryptedData xmlns=\"http://www.w3.org/2001/04/xmlenc#\"><EncryptionMethod Algorithm=\"http://www.idpf.org/2008/embedding\"/></EncryptedData></encryption>";
         assert!(crate::doc_read::epub(&build(Some(fonts_only))).is_ok(), "scrambled fonts are no protection");
         let drm = fonts_only.replace("http://www.idpf.org/2008/embedding", "http://www.w3.org/2001/04/xmlenc#aes128-cbc");

@@ -40,6 +40,12 @@ fn measure(p: &Path, t: &mut Totals) {
     }
 }
 
+/// Whether `dir` is `folder` or somewhere in it, also when a link on the way hides that. (A link is no folder: it can go anywhere.)
+fn is_inside(dir: &Path, folder: &Path) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    dir.starts_with(folder) || (!folder.is_symlink() && real(dir).zip(real(folder)).is_some_and(|(d, f)| d.starts_with(f)))
+}
+
 struct Run<'a> {
     tracker: &'a Tracker,
     done_items: u32,
@@ -102,8 +108,13 @@ fn keep_both_name(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
 fn free_name(dir: &Path, name: &str, is_dir: bool, taken: &HashSet<&Path>) -> PathBuf {
     let (stem, ext) = if is_dir { (name, "") } else { split_ext(name) };
     for n in 2..100_000 {
-        let candidate = if ext.is_empty() { format!("{stem} ({n})") } else { format!("{stem} ({n}).{ext}") };
-        let p = dir.join(candidate);
+        let end = if ext.is_empty() { format!(" ({n})") } else { format!(" ({n}).{ext}") };
+        // (a name takes 255 bytes at most: one that leaves no room for the number is made shorter)
+        let mut cut = stem.len().min(255usize.saturating_sub(end.len()));
+        while !stem.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let p = dir.join(format!("{}{end}", &stem[..cut]));
         if std::fs::symlink_metadata(&p).is_err() && !taken.contains(p.as_path()) {
             return p;
         }
@@ -145,6 +156,16 @@ fn check_arrival(src: &Path, dst: &mut PathBuf, replace: Option<(u64, u64)>) -> 
     Ok(())
 }
 
+/// The name `dst` has while it is being written. A name takes 255 bytes at most, and one near that has no room for more.
+fn part_path(dst: &Path) -> PathBuf {
+    let name = dst.file_name().unwrap_or_default().to_string_lossy();
+    let mut end = name.len().min(240);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    dst.with_file_name(format!(".{}.rf-part", &name[..end]))
+}
+
 /// Copies one file's bytes, permissions and times; a link as a link.
 fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
     let md = std::fs::symlink_metadata(src)?;
@@ -156,8 +177,12 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
         std::os::unix::fs::symlink(target, dst)?;
         return Ok(true);
     }
+    // (opening a pipe waits for a program to write to it, and a device may never end)
+    if !md.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "a pipe, socket or device cannot be copied"));
+    }
     let mut from = std::fs::File::open(src)?;
-    let tmp = dst.with_file_name(format!(".{}.rf-part", dst.file_name().unwrap_or_default().to_string_lossy()));
+    let tmp = part_path(dst);
     let mut to = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
     let mut buf = vec![0u8; 1 << 20];
     let limit = run.tracker.limit.load(Ordering::Relaxed);
@@ -273,6 +298,13 @@ fn remove_any(p: &Path) -> std::io::Result<()> {
     if md.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) }
 }
 
+/// Whether `a` and `b` are one item: the same name in the same folder, which a link to that folder (or a second mount of it) gives
+/// another path.
+fn same_place(a: &Path, b: &Path) -> bool {
+    let folder = |p: &Path| p.parent().and_then(|d| std::fs::metadata(d).ok()).map(|m| (m.dev(), m.ino()));
+    a == b || (a.file_name() == b.file_name() && folder(a).is_some_and(|f| folder(b) == Some(f)))
+}
+
 /// Copy or move `sources` into `dest_dir`. Returns like `fileops::transfer_tracked`.
 pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Tracker) -> anyhow::Result<bool> {
     std::fs::create_dir_all(dest_dir)?;
@@ -298,7 +330,8 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     for src in sources {
         let Some(name) = tracker.arriving_name(src) else { continue };
         let dst = dest_dir.join(&name);
-        if dst == *src {
+        // (a folder merged into itself, then removed as moved, would be gone)
+        if same_place(src, &dst) {
             if kind == Transfer::Move {
                 continue;
             }
@@ -306,7 +339,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
             plan.push((src.clone(), keep_both_name(dest_dir, &name.to_string_lossy(), is_dir)));
             continue;
         }
-        if dest_dir.starts_with(src) {
+        if is_inside(dest_dir, src) {
             anyhow::bail!("cannot put a folder inside itself: {}", src.display());
         }
         if exists(&dst) {
@@ -628,6 +661,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// The destination is a link to the folder the items are in already.
+    #[test]
+    fn a_folder_moved_to_where_it_is_through_a_link_stays() {
+        let d = scratch("through-link");
+        std::fs::create_dir_all(d.join("docs/work")).unwrap();
+        std::fs::write(d.join("docs/work/a.txt"), b"mine").unwrap();
+        std::os::unix::fs::symlink(d.join("docs"), d.join("link")).unwrap();
+        assert!(transfer(Transfer::Move, &[d.join("docs/work")], &d.join("link"), &tracker()).unwrap());
+        assert_eq!(std::fs::read(d.join("docs/work/a.txt")).unwrap(), b"mine");
+        // a copy keeps both, as it does in the folder itself
+        assert!(transfer(Transfer::Copy, &[d.join("docs/work")], &d.join("link"), &tracker()).unwrap());
+        assert_eq!(std::fs::read(d.join("docs/work (2)/a.txt")).unwrap(), b"mine");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn conflicts_are_asked_and_skip_is_kept() {
         let d = scratch("conflict");
@@ -641,6 +689,19 @@ mod tests {
         }));
         assert!(transfer(Transfer::Copy, &[d.join("a")], &d.join("out"), &t).unwrap());
         assert_eq!(std::fs::read(d.join("out/a")).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_folder_is_not_copied_into_itself_through_a_link() {
+        let d = scratch("into-itself");
+        std::fs::create_dir_all(d.join("docs/sub")).unwrap();
+        std::os::unix::fs::symlink(d.join("docs/sub"), d.join("link")).unwrap();
+        assert!(transfer(Transfer::Copy, &[d.join("docs")], &d.join("link"), &tracker()).is_err());
+        assert_eq!(std::fs::read_dir(d.join("docs/sub")).unwrap().count(), 0, "nothing was copied");
+        // the link itself is a small file: it may go into the folder it leads to
+        assert!(transfer(Transfer::Copy, &[d.join("link")], &d.join("docs/sub"), &tracker()).unwrap());
+        assert!(d.join("docs/sub/link").is_symlink());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -677,6 +738,18 @@ mod tests {
         }
         assert_eq!(t.results.lock().unwrap().len(), files.len());
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_file_with_a_very_long_name_is_copied() {
+        let d = scratch("long");
+        std::fs::create_dir(d.join("out")).unwrap();
+        for name in ["a".repeat(255), format!("{}.txt", "文".repeat(83))] {
+            std::fs::write(d.join(&name), b"x").unwrap();
+            transfer(Transfer::Copy, &[d.join(&name)], &d.join("out"), &tracker()).unwrap();
+            assert_eq!(std::fs::read(d.join("out").join(&name)).unwrap(), b"x");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -717,12 +790,49 @@ mod tests {
     }
 
     #[test]
+    fn a_pipe_in_a_folder_does_not_hold_the_copy_up() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = scratch("pipe");
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::create_dir(d.join("out")).unwrap();
+        std::fs::write(d.join("src/a.txt"), b"x").unwrap();
+        let pipe = std::ffi::CString::new(d.join("src/pipe").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (src, out) = (d.join("src"), d.join("out"));
+        std::thread::spawn(move || tx.send(transfer(Transfer::Move, &[src], &out, &tracker()).map_err(|e| e.to_string())));
+        // (a move inside one file system is a rename, and takes the pipe along)
+        assert_eq!(rx.recv_timeout(Duration::from_secs(20)), Ok(Ok(true)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (src, out) = (d.join("out/src"), d.join("copy"));
+        std::thread::spawn(move || tx.send(transfer(Transfer::Copy, &[src], &out, &tracker()).map_err(|e| e.to_string())));
+        let said = rx.recv_timeout(Duration::from_secs(20)).expect("the copy waits on the pipe").unwrap_err();
+        assert!(said.contains("pipe"), "{said}");
+        assert_eq!(std::fs::read(d.join("copy/src/a.txt")).unwrap(), b"x", "the rest is copied");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn delete_permanent_removes_a_tree() {
         let d = scratch("del");
         std::fs::create_dir_all(d.join("x/y")).unwrap();
         std::fs::write(d.join("x/y/z"), b"1").unwrap();
         assert!(delete_permanent(&[d.join("x")], &tracker()).unwrap());
         assert!(!d.join("x").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn both_are_kept_when_the_name_has_no_room_for_a_number() {
+        let d = scratch("long-both");
+        for (name, second) in [("a".repeat(240) + ".txt", "a".repeat(240) + " (2).txt"), ("ğ".repeat(125) + ".txt", "ğ".repeat(123) + " (2).txt")] {
+            std::fs::write(d.join(&name), b"x").unwrap();
+            assert_eq!(keep_both_name(&d, &name, false), d.join(second));
+        }
+        let long = "b".repeat(255);
+        std::fs::create_dir(d.join(&long)).unwrap();
+        transfer(Transfer::Copy, &[d.join(&long)], &d, &tracker()).unwrap();
+        assert!(d.join("b".repeat(251) + " (2)").is_dir());
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -317,6 +317,8 @@ pub mod apps {
         name: String,
         exec: String,
         icon: String,
+        /// `Terminal=true`: a program that runs in a terminal
+        terminal: bool,
     }
 
     /// The entry a `.desktop` file's text holds, when it is one to show: a program with a name and a command, neither hidden
@@ -324,7 +326,7 @@ pub mod apps {
     fn entry_of(id: &str, text: &str) -> Option<Entry> {
         let mut section = false;
         let (mut name, mut exec, mut icon, mut kind) = (String::new(), String::new(), String::new(), String::new());
-        let (mut try_exec, mut hidden, mut no_display) = (None, false, false);
+        let (mut try_exec, mut hidden, mut no_display, mut terminal) = (None, false, false, false);
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with('[') {
@@ -344,6 +346,7 @@ pub mod apps {
                 "Type" => kind = v.to_string(),
                 "NoDisplay" => no_display = v.eq_ignore_ascii_case("true"),
                 "Hidden" => hidden = v.eq_ignore_ascii_case("true"),
+                "Terminal" => terminal = v.eq_ignore_ascii_case("true"),
                 _ => {}
             }
         }
@@ -356,13 +359,14 @@ pub mod apps {
                 return None;
             }
         }
-        Some(Entry { id: id.to_string(), name, exec, icon })
+        Some(Entry { id: id.to_string(), name, exec, icon, terminal })
     }
 
     /// The applications of these data folders, each `.desktop` id once (the first folder keeps one it shares with a later
     /// folder, as the XDG spec says), sorted by name.
     fn entries_in(dirs: &[PathBuf]) -> Vec<Entry> {
-        let mut by_id: std::collections::BTreeMap<String, Entry> = std::collections::BTreeMap::new();
+        // (one that is not to be shown keeps its id too: that is how a user hides an application of the system)
+        let mut by_id: std::collections::BTreeMap<String, Option<Entry>> = std::collections::BTreeMap::new();
         for d in dirs {
             let Ok(rd) = std::fs::read_dir(d.join("applications")) else { continue };
             for e in rd.flatten() {
@@ -375,12 +379,11 @@ pub mod apps {
                     continue;
                 }
                 let Ok(text) = std::fs::read_to_string(&path) else { continue };
-                if let Some(entry) = entry_of(&id, &text) {
-                    by_id.insert(id, entry);
-                }
+                let entry = entry_of(&id, &text);
+                by_id.insert(id, entry);
             }
         }
-        let mut v: Vec<Entry> = by_id.into_values().collect();
+        let mut v: Vec<Entry> = by_id.into_values().flatten().collect();
         v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id)));
         v
     }
@@ -470,7 +473,7 @@ pub mod apps {
         let (entry, file) = entry_with_file(app).ok_or_else(|| anyhow::anyhow!("{}: no application entry", app.id))?;
         let argv = exec_argv(&entry.exec, &entry.icon, &entry.name, &file.to_string_lossy())
             .ok_or_else(|| anyhow::anyhow!("{}: empty Exec=", entry.id))?;
-        spawn(&argv)
+        spawn(&if entry.terminal { crate::shell::in_terminal(argv)? } else { argv })
     }
 
     /// Where the application's program is, for "Show in folder" (an AppImage's own file, `/usr/bin/nautilus` for Files).
@@ -538,6 +541,20 @@ pub mod apps {
             let _ = std::fs::remove_dir_all(&d);
         }
 
+        #[test]
+        fn an_application_the_user_hides_is_not_listed_from_the_system() {
+            let d = scratch("hides");
+            let (user, system) = (d.join("user/applications"), d.join("system/applications"));
+            std::fs::create_dir_all(&user).unwrap();
+            std::fs::create_dir_all(&system).unwrap();
+            for (id, line) in [("a.desktop", "NoDisplay=true"), ("b.desktop", "Hidden=true")] {
+                std::fs::write(user.join(id), desktop("Mine", "x") + line + "\n").unwrap();
+                std::fs::write(system.join(id), desktop("The system's", "x")).unwrap();
+            }
+            assert_eq!(entries_in(&[d.join("user"), d.join("system")]), []);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
         /// `Exec=` becomes the program and its arguments; the field codes that stand for a file go (no file is opened), and
         /// the others are filled in.
         #[test]
@@ -548,6 +565,13 @@ pub mod apps {
             // an empty icon gets no --icon with an empty argument
             assert_eq!(argv("app %i", "", "App", ""), ["app"]);
             assert_eq!(exec_argv("%f", "", "", ""), None, "nothing to start");
+        }
+
+        #[test]
+        fn an_application_says_when_it_needs_a_terminal() {
+            assert!(entry_of("htop.desktop", &(desktop("Htop", "htop") + "Terminal=true\n")).unwrap().terminal);
+            assert!(!entry_of("gimp.desktop", &(desktop("GIMP", "gimp") + "Terminal=false\n")).unwrap().terminal);
+            assert!(!entry_of("gimp.desktop", &desktop("GIMP", "gimp")).unwrap().terminal);
         }
 
         /// The Desktop Entry spec expands a field code wherever it stands in an argument ("--title=%c"), and
@@ -4168,9 +4192,8 @@ pub mod listing {
         let is_dir = meta.is_dir();
         let kind = if is_dir { EntryKind::Dir } else { EntryKind::File };
         let to_ms = |t: std::io::Result<std::time::SystemTime>| -> i64 {
-            t.ok()
-                .and_then(|s| s.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_millis() as i64)
+            // (a time before 1970 is a negative one: 0 says there is none)
+            t.map_or(0, |s| s.duration_since(UNIX_EPOCH).map_or_else(|e| -(e.duration().as_millis() as i64), |d| d.as_millis() as i64))
         };
         let mut attrs = 0u32;
         if is_dir { attrs |= rf_core::entry::attrs::DIRECTORY; }
@@ -4244,6 +4267,17 @@ pub mod listing {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(map_err(e)),
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_file_from_before_1970_has_its_date() {
+        let path = std::env::temp_dir().join(format!("rf-listing-old-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_modified(UNIX_EPOCH - std::time::Duration::from_millis(86_400_000)).unwrap();
+        let entry = entry_from("old", &file.metadata().unwrap(), false);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(entry.modified_ms, -86_400_000);
     }
 }
 
@@ -5546,10 +5580,32 @@ pub mod shell {
         }
     }
 
-    pub fn open_terminal(dir: &Path) -> anyhow::Result<()> {
+    /// `argv` as a command line that runs it in the terminal `program`: what a `.desktop` file with `Terminal=true` asks for (vim,
+    /// htop). Started by itself such a program has no screen and ends at once.
+    pub fn terminal_command(program: &str, argv: Vec<String>) -> Vec<String> {
+        let before: &[&str] = match Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or(program) {
+            "gnome-terminal" => &["--"],
+            "xfce4-terminal" => &["-x"],
+            "wezterm" => &["start", "--"],
+            "kitty" | "foot" => &[],
+            _ => &["-e"],
+        };
+        std::iter::once(program).chain(before.iter().copied()).map(String::from).chain(argv).collect()
+    }
+
+    /// [`terminal_command`] with the terminal of this computer.
+    pub fn in_terminal(argv: Vec<String>) -> anyhow::Result<Vec<String>> {
+        Ok(terminal_command(&this_terminal()?, argv))
+    }
+
+    fn this_terminal() -> anyhow::Result<String> {
         let wanted = std::env::var("TERMINAL").ok();
         let installed = |p: &str| if p.contains('/') { Path::new(p).is_file() } else { crate::on_path(p) };
-        let program = terminal_program(wanted.as_deref(), &installed).ok_or_else(|| anyhow::anyhow!("no terminal found (set $TERMINAL)"))?;
+        terminal_program(wanted.as_deref(), &installed).ok_or_else(|| anyhow::anyhow!("no terminal found (set $TERMINAL)"))
+    }
+
+    pub fn open_terminal(dir: &Path) -> anyhow::Result<()> {
+        let program = this_terminal()?;
         let mut child = std::process::Command::new(&program)
             .args(terminal_args(&program, dir))
             .current_dir(dir)
@@ -5636,6 +5692,17 @@ pub mod shell {
             assert!(err.to_string().contains("rf-no-such-program"), "{err}");
         }
 
+
+        #[test]
+        fn a_program_is_run_in_each_terminal_its_own_way() {
+            let of = |terminal| terminal_command(terminal, vec!["vim".into(), "/a b.txt".into()]).join("|");
+            assert_eq!(of("gnome-terminal"), "gnome-terminal|--|vim|/a b.txt");
+            assert_eq!(of("/usr/bin/konsole"), "/usr/bin/konsole|-e|vim|/a b.txt");
+            assert_eq!(of("xfce4-terminal"), "xfce4-terminal|-x|vim|/a b.txt");
+            assert_eq!(of("wezterm"), "wezterm|start|--|vim|/a b.txt");
+            assert_eq!(of("kitty"), "kitty|vim|/a b.txt");
+            assert_eq!(of("x-terminal-emulator"), "x-terminal-emulator|-e|vim|/a b.txt");
+        }
 
         #[test]
         fn the_users_terminal_wins_and_then_the_desktops() {
