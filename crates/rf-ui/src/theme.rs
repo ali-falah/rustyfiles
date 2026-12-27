@@ -60,7 +60,15 @@ fn installed(cx: &App, choices: &[&'static str]) -> SharedString {
 pub fn system_font(cx: &App) -> SharedString {
     static FAMILY: std::sync::OnceLock<SharedString> = std::sync::OnceLock::new();
     FAMILY.get_or_init(|| {
-        if cfg!(windows) { installed(cx, &["Segoe UI Variable Text"]) } else { ".SystemUIFont".into() }
+        if cfg!(windows) {
+            installed(cx, &["Segoe UI Variable Text"])
+        } else if cfg!(target_os = "linux") {
+            // GPUI's Linux default for `.SystemUIFont` is IBM Plex Sans, which Fedora does not install. Pick an installed
+            // desktop UI family so the text system does not warn for every weight and fall back indirectly.
+            installed(cx, &["Adwaita Sans", "Cantarell", "Noto Sans", "DejaVu Sans"])
+        } else {
+            ".SystemUIFont".into()
+        }
     }).clone()
 }
 

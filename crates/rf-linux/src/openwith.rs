@@ -46,6 +46,12 @@ pub fn handlers(ext: &str) -> Vec<App> {
     with_icons(apps_for(ext, &dirs), &dirs)
 }
 
+/// The default program for `mime` (`inode/directory` for folders), from the user's and the desktop's mimeapps lists.
+pub fn default_app(mime: &str) -> Option<String> {
+    let dirs = Dirs::from_env();
+    MimeApps::read(&dirs).default.get(mime).and_then(|ids| ids.first().cloned())
+}
+
 /// The programs offered for a selection: a folder's are the desktop's programs for folders (`inode/directory`), a file's
 /// those for its type. A mixed selection or one without a common extension offers none.
 pub fn handlers_for_items(items: &[PathBuf]) -> Vec<App> {

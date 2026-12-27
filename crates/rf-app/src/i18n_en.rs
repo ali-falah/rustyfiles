@@ -2429,6 +2429,10 @@ pub const EN: &[(&str, &str)] = &[
     ("Ağ simgesinin yanında indirme ve yükleme hızını yazar. Dock ekranın yan kenarındayken hız simgenin ipucunda görünür.", "Shows the download and upload speed beside the network symbol. With the Dock at the side of the screen, the speed is in the symbol's tooltip."),
     ("İndirme {down}, yükleme {up}", "Download {down}, upload {up}"),
     // (written in English in both places, the Turkish is the maintainer's to give)
+    ("Masaüstü ile bütünleşme", "Desktop integration"),
+    ("Varsayılan dosya yöneticisi", "Default file manager"),
+    ("Varsayılan dosya yöneticisi olarak ayarla", "Set as default file manager"),
+    ("Klasörler masaüstünde ve diğer programlarda rustyfiles ile açılır. Yalnızca bu kullanıcı için; istediğiniz an geri alınır.", "Folders opened from the desktop and other apps open in rustyfiles. Applies to this user only and can be reverted at any time."),
     ("Pil dolu bir blok olarak", "Battery as a filled block"),
     ("Pil düğmesi, doluluğu kadar dolan yuvarlak bir bloktur: içinde sayı, şarj olurken bir şimşek, bitmek üzereyken bir ünlem, pil tasarrufunda bir yaprak. Yalnızca pili olan bilgisayarlarda.", "The battery button is a rounded block filled as far as the level, with the number in it and a bolt while charging, an exclamation mark when it is nearly empty, a leaf with battery saver. Only on computers with a battery."),
     ("Pil", "Battery"),

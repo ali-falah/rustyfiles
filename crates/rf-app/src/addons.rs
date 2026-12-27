@@ -668,8 +668,13 @@ fn agent_with(body_limit: std::time::Duration, url: &str) -> ureq::Agent {
         .https_only(url.starts_with("https://"))
         .timeout_connect(Some(std::time::Duration::from_secs(15)))
         .timeout_recv_body(Some(body_limit))
-        .http_status_as_error(false)
-        .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build());
+        .http_status_as_error(false);
+    // Keep the platform verifier on Windows and macOS. On Linux its ureq feature is not compiled (it comes through Velopack,
+    // a Windows-only dependency), and asking for it panics the worker; ureq's default WebPki root store is used there instead.
+    #[cfg(not(target_os = "linux"))]
+    {
+        config = config.tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build());
+    }
     if let Some(proxy) = proxy() {
         config = config.proxy(Some(proxy));
     }
@@ -1641,6 +1646,13 @@ mod tests {
         assert!(download(&url, &to, 100_000, &|_| {}, &|| false).is_err());
         assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 1 + DRY_TRIES);
         let _ = std::fs::remove_file(&to);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_https_agent_builds_with_linux_root_store() {
+        // PlatformVerifier panicked here before the Linux build stopped asking for it.
+        let _ = super::agent_with(super::BODY_LIMIT, "https://example.com");
     }
 
     #[test]

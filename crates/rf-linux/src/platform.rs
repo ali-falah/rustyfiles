@@ -984,7 +984,7 @@ pub mod dialogs {
     /// `path` as one argument of an `Exec` key (Desktop Entry Specification, "The Exec key"): in double quotes with `"`, `` ` ``, `$`
     /// and `\` escaped by a backslash, then every backslash doubled as a string value asks, and `%` doubled. None for a path that
     /// is not UTF-8 or holds a control character, which the key cannot carry.
-    fn exec_arg(path: &Path) -> Option<String> {
+    pub(crate) fn exec_arg(path: &Path) -> Option<String> {
         let s = path.to_str().filter(|s| !s.chars().any(char::is_control))?;
         let mut quoted = String::from("\"");
         for c in s.chars() {

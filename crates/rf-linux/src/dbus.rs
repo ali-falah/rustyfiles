@@ -567,7 +567,9 @@ pub mod filemanager1 {
 
     pub const BUS_NAME: &str = "org.freedesktop.FileManager1";
     pub const OBJECT_PATH: &str = "/org/freedesktop/FileManager1";
-    pub const SERVICE_FILE: &str = "org.rustyfiles.FileManager1.service";
+    pub const SERVICE_FILE: &str = "org.freedesktop.FileManager1.service";
+    /// The path GNOME desktop icons' `trash:///` request is handed to the app as (the app maps it to its Recycle Bin).
+    pub const TRASH_PATH: &str = "shell:RecycleBinFolder";
 
     const NAME_FLAG_ALLOW_REPLACEMENT: u32 = 0x1;
     const NAME_FLAG_REPLACE_EXISTING: u32 = 0x2;
@@ -632,9 +634,9 @@ pub mod filemanager1 {
     pub fn service_text(exe: &str) -> String {
         let cmd = if exe.bytes().any(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'\\')) {
             let escaped = exe.replace('\\', "\\\\").replace('"', "\\\"");
-            format!("\"{escaped}\" --no-window")
+            format!("\"{escaped}\" --file-manager-service")
         } else {
-            format!("{exe} --no-window")
+            format!("{exe} --file-manager-service")
         };
         format!("[D-BUS Service]\nName={BUS_NAME}\nExec={cmd}\n")
     }
@@ -736,9 +738,39 @@ pub mod filemanager1 {
         // User picked another default file manager outside RustyFiles (e.g. KDE/GNOME settings):
         // remove our user-level D-Bus service file so it stops shadowing the system one (#5412).
         if let Some(path) = service_file {
+            let ours = std::fs::read_to_string(path).is_ok_and(|t| t.contains("# X-RustyFiles-Generated=true"));
+            let backup = path.with_file_name(format!(
+                "{}.rustyfiles-backup",
+                path.file_name().and_then(|n| n.to_str()).unwrap_or(SERVICE_FILE)
+            ));
             let _ = std::fs::remove_file(path);
+            if ours && backup.is_file() {
+                if std::fs::read_to_string(&backup).is_ok_and(|t| service_program_alive(&t)) {
+                    let _ = std::fs::rename(&backup, path);
+                } else {
+                    let _ = std::fs::remove_file(&backup);
+                }
+            }
         }
         false
+    }
+
+    fn service_program_alive(text: &str) -> bool {
+        let Some(raw) = text.lines().find_map(|l| l.trim().strip_prefix("Exec=")) else { return false };
+        let raw = raw.trim();
+        let program = if let Some(rest) = raw.strip_prefix('"') {
+            rest.split('"').next().unwrap_or("")
+        } else {
+            raw.split_whitespace().next().unwrap_or("")
+        };
+        if program.is_empty() {
+            return false;
+        }
+        if program.contains('/') {
+            Path::new(program).is_file()
+        } else {
+            crate::on_path(program)
+        }
     }
 
     pub(crate) fn parse_default_dir_handler(text: &str) -> Option<String> {
@@ -985,6 +1017,10 @@ pub mod filemanager1 {
         if uri.contains('\0') {
             return None;
         }
+        let trimmed = uri.trim();
+        if matches!(trimmed.to_ascii_lowercase().as_str(), "trash:///" | "trash://" | "trash:/" | "trash:") {
+            return Some(PathBuf::from(TRASH_PATH));
+        }
         if let Some(p) = crate::recent::file_uri_path(uri) {
             return (!p.as_os_str().as_encoded_bytes().contains(&0)).then_some(p);
         }
@@ -1117,14 +1153,22 @@ mod tests {
     }
 
     #[test]
+    fn filemanager1_maps_the_trash_uri_to_the_recycle_bin_message() {
+        assert_eq!(
+            filemanager1::decode_local_paths(&["trash:///".into(), "TRASH://".into(), "trash:/".into(), "trash:".into()]),
+            vec![PathBuf::from(filemanager1::TRASH_PATH); 4]
+        );
+    }
+
+    #[test]
     fn filemanager1_service_file_quotes_only_when_needed() {
         assert_eq!(
             filemanager1::service_text("/usr/bin/rustyfiles"),
-            "[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=/usr/bin/rustyfiles --no-window\n"
+            "[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=/usr/bin/rustyfiles --file-manager-service\n"
         );
         assert_eq!(
             filemanager1::service_text("/home/u/My Apps/rustyfiles.AppImage"),
-            "[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=\"/home/u/My Apps/rustyfiles.AppImage\" --no-window\n"
+            "[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=\"/home/u/My Apps/rustyfiles.AppImage\" --file-manager-service\n"
         );
         let mimeapps = "[Added Associations]\ninode/directory=other.desktop;\n[Default Applications]\ninode/directory=com.rustyfiles.linux.desktop;org.kde.dolphin.desktop;\n";
         assert_eq!(filemanager1::parse_default_dir_handler(mimeapps).as_deref(), Some("com.rustyfiles.linux.desktop"));
@@ -1138,12 +1182,16 @@ mod tests {
         let cfg = dir.join("config");
         let data = dir.join("data");
         std::fs::create_dir_all(&cfg).unwrap();
-        let service = data.join("dbus-1/services/org.rustyfiles.FileManager1.service");
+        let service = data.join("dbus-1/services/org.freedesktop.FileManager1.service");
         std::fs::create_dir_all(service.parent().unwrap()).unwrap();
         std::fs::write(&service, filemanager1::service_text("/usr/bin/rustyfiles")).unwrap();
 
         // While RustyFiles is the default, serving stays active and the service file remains.
-        std::fs::write(cfg.join("mimeapps.list"), "[Default Applications]\ninode/directory=com.rustyfiles.linux.desktop;\n").unwrap();
+        std::fs::write(
+            cfg.join("mimeapps.list"),
+            format!("[Default Applications]\ninode/directory={};\n", crate::default_fm::DESKTOP_ID),
+        )
+        .unwrap();
         let is_default = filemanager1::default_dir_handler_in(Some(&cfg), Some(&data), "KDE", "", "").as_deref()
             == Some(crate::default_fm::DESKTOP_ID);
         assert!(filemanager1::reconcile_service(false, is_default, Some(&service)));

@@ -141,7 +141,18 @@ impl SubInfo {
     /// The page's name as shown. Turkish source text, translated where it is drawn. (The Dock's island pages were "top" and "bottom"
     /// with the Dock on the right edge of the screen, discussion 1594; they are named by what is on them now, design 2.2, M16.)
     pub fn shown_name(&self) -> &'static str {
+        if cfg!(target_os = "linux") && self.sub == Sub::WindowsExplorer {
+            return "Masaüstü ile bütünleşme";
+        }
         self.name
+    }
+
+    /// The one line on what is in the sub-page: Linux has the folder handler, not Windows' shell and Open/Save hooks.
+    pub fn shown_blurb(&self) -> &'static str {
+        if cfg!(target_os = "linux") && self.sub == Sub::WindowsExplorer {
+            return "Varsayılan dosya yöneticisi";
+        }
+        self.blurb
     }
 }
 

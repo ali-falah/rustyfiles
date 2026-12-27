@@ -451,7 +451,7 @@ pub(crate) fn page_words(sub: Sub) -> String {
     let info = nav::info(sub);
     let cat = nav::CATS.iter().find(|c| c.0 == info.cat).map_or("", |c| c.2);
     let mut words: Vec<&str> = Vec::new();
-    for text in [info.name, info.shown_name(), info.blurb, cat] {
+    for text in [info.name, info.shown_name(), info.shown_blurb(), cat] {
         words.push(text);
         words.push(crate::i18n::t(text));
         words.extend(crate::i18n::english_of(text));
@@ -2178,7 +2178,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 }
                 let title = shown_title(sub);
                 // the one line of what is on the page, under its title (design 4.2): the card that showed it went with the card lists
-                blurb = Some(page_blurb(p, info.blurb));
+                blurb = Some(page_blurb(p, info.shown_blurb()));
                 let mut body = Vec::new();
                 // the strip of icons lists no pages: the open category's are pills under the title instead (design 4.2)
                 if strip && nav::subs(at.cat).len() > 1 {
@@ -2221,7 +2221,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 let name = nav::CATS.iter().find(|c| c.0 == cat).map(|c| crate::i18n::t(c.2)).unwrap_or_default();
                 path = Some(path_row(p, cat, name));
             }
-            blurb = Some(page_blurb(p, nav::info(sub).blurb));
+            blurb = Some(page_blurb(p, nav::info(sub).shown_blurb()));
             title_chip = crate::settings_changed::page_chip(p, &s, &crate::look::config::get(cx).clone(), sub, true);
         } else if searchable || filter.is_some() {
             rows.push(crate::settings_changed::chips(p, filter, filter_page));
@@ -8777,14 +8777,19 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("geçiş")
     );
     let dfm_on = crate::DEFAULT_FM.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_os = "linux"))]
     let dialogs_on = crate::FILE_DIALOGS.load(std::sync::atomic::Ordering::Relaxed);
     // (only looks: the copy is made when the switch is turned on)
+    #[cfg(not(target_os = "linux"))]
     let has_dll = std::env::current_exe().is_ok_and(|e| e.with_file_name(rf_win::dialog_reg::DLL_NAME).exists());
     // while rustyfiles is the default file manager: archives can be given to it too (only the
     // user can pick the default app, in Windows' own page). Otherwise the row is dimmed and says what it needs: it used to vanish,
     // and the Archives page did not say why it was not there (design 1.4.6).
     note_as(Sub::FilesArchives);
-    let archives = {
+    #[cfg(target_os = "linux")]
+    let archives: Option<AnyElement> = None;
+    #[cfg(not(target_os = "linux"))]
+    let archives: Option<AnyElement> = {
         let row = card(
             p,
             L::FileArchive,
@@ -8797,7 +8802,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 }
             }),
         );
-        if dfm_on { row } else { inert_with_line(p, 50., t!("Yalnızca “{x}” açıkken işe yarar.").replace("{x}", t!("Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın")), row) }
+        Some(if dfm_on { row } else { inert_with_line(p, 50., t!("Yalnızca “{x}” açıkken işe yarar.").replace("{x}", t!("Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın")), row) })
     };
     let mut out: Vec<AnyElement> = Vec::new();
     part_at(out.len(), Sub::GeneralBackup);
@@ -9020,6 +9025,39 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     ]);
     // rustyfiles and Windows › Replace File Explorer (design 1.1.1, M14): the run mode on top, the switches it sets under it
     part_at(out.len(), Sub::WindowsExplorer);
+    #[cfg(target_os = "linux")]
+    {
+        let dfm_desc = t!("Klasörler masaüstünde ve diğer programlarda rustyfiles ile açılır. Yalnızca bu kullanıcı için; istediğiniz an geri alınır.");
+        let exe = std::env::current_exe().map(|e| rf_win::package::launch_path(&e).display().to_string()).unwrap_or_default();
+        out.push(card(
+            p,
+            L::AppWindow,
+            t!("Varsayılan dosya yöneticisi olarak ayarla"),
+            Some(dfm_desc),
+            switch("dfm", p, dfm_on, move |window, cx| {
+                let _ = window;
+                let exe = exe.clone();
+                cx.spawn(async move |cx| {
+                    let state = cx.background_executor().spawn(async move {
+                        let classes = rf_win::default_fm::CLASSES;
+                        let r = if dfm_on { rf_win::default_fm::disable(classes) } else { rf_win::default_fm::enable(&exe, classes) };
+                        if let Err(e) = r {
+                            log::warn!("default file manager: {e:#}");
+                        }
+                        rf_win::default_fm::is_enabled(classes)
+                    }).await;
+                    cx.update(|cx| {
+                        // (after the change, not before it: a refresh right after the click still read the old switch state)
+                        crate::DEFAULT_FM.store(state, std::sync::atomic::Ordering::Relaxed);
+                        cx.refresh_windows();
+                    });
+                })
+                .detach();
+            }),
+        ));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
     // Explorer's windows are caught by the file manager's own process, so with background mode off only while a window is open: the
     // row still works then, so it stays live and says so (design 1.0, "works only while rustyfiles runs")
     let catch_explorer = card(
@@ -9071,11 +9109,14 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     // (Explorer's own icon on the taskbar starts Explorer itself, which the switches above may not catch: issue 4618)
     #[cfg(windows)]
     out.push(crate::taskbar_pin::row(p, cx));
+    }
     // The one switch for the jobs that need administrator rights (off by default; crate::admin_helper): Windows asks once when it is
     // turned on, and again when it is turned off (the helper and its task are removed then). Shown once a feature uses it
     // (`admin_helper::OFFERED`), or in a debug build, or when it is on already.
     part_at(out.len(), Sub::Admin);
-    if crate::admin_helper::OFFERED || cfg!(debug_assertions) || crate::admin_helper::ON.load(std::sync::atomic::Ordering::Relaxed) {
+    if cfg!(not(target_os = "linux"))
+        && (crate::admin_helper::OFFERED || cfg!(debug_assertions) || crate::admin_helper::ON.load(std::sync::atomic::Ordering::Relaxed))
+    {
         let on = crate::admin_helper::ON.load(std::sync::atomic::Ordering::Relaxed);
         let busy = crate::admin_helper::busy();
         let mut row = div().child(card(
@@ -9100,6 +9141,8 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         }
         out.push(row.into_any_element());
     }
+    #[cfg(not(target_os = "linux"))]
+    {
     // rustyfiles as the Windows shell from the next sign-in (experimental): the per-user Winlogon Shell value names the guard, which
     // gives Explorer back on its own when the shell cannot run (rf_win::shell_switch). Only an installed copy has the guard.
     part_at(out.len(), Sub::WindowsExplorer);
@@ -9125,6 +9168,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     }
     // another program is the folder handler for this user (Discord, 2026-11-29: File Pilot's leftover entry, its program gone, made
     // every folder answer "Application not found", and it also wins over the switch above): said, with a way to take its place
+    let can_go_away = rf_win::portable::can_go_away();
     if let Some(other) = rf_win::default_fm::other_folder_handler(rf_win::default_fm::CLASSES) {
         let who = other.program.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| other.command.clone());
         let mut text = t!("{program} klasörleri açan program olarak kayıtlı: Windows klasörleri onunla açar, rustyfiles'ın varsayılan dosya yöneticisi ayarı geçerli olmaz.").replace("{program}", &who);
@@ -9145,11 +9189,16 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         }
         out.push(card(p, L::TriangleAlert, t!("Klasörleri başka bir program açıyor"), Some(&text), take));
     }
+    }
     part_at(out.len(), Sub::FilesArchives);
-    out.push(archives);
+    if let Some(archives) = archives {
+        out.push(archives);
+    }
     // rustyfiles and Windows › Open and Save windows (design 1.1.3, M14): the switch heads an expander with what belongs to it, so
     // its rows show whatever the switch says (dimmed while it is off) and the page no longer reads as six unrelated cards
     part_at(out.len(), Sub::WindowsDialogs);
+    #[cfg(not(target_os = "linux"))]
+    {
     // other apps' Open / Save / folder dialogs show rustyfiles (needs rustyfiles_dialog.dll)
     // (issue 4165: Smart App Control blocks the unsigned dialog DLL inside browsers, so the card says so while it is on)
     let dialogs_desc: String = {
@@ -9369,6 +9418,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         } else {
             inert_with_line(p, 50., no_dll, list)
         });
+    }
     }
     // issue 690: for the user's own scripts and launchers, read-only, off by default
     part_at(out.len(), Sub::Developer);
